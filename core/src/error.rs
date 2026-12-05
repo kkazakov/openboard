@@ -24,12 +24,6 @@ impl CoreError {
     }
 }
 
-impl From<rusqlite::Error> for CoreError {
-    fn from(error: rusqlite::Error) -> Self {
-        Self::Storage { message: error.to_string() }
-    }
-}
-
 impl From<std::io::Error> for CoreError {
     fn from(error: std::io::Error) -> Self {
         Self::Storage { message: error.to_string() }

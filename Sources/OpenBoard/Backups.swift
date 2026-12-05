@@ -4,8 +4,12 @@ import Foundation
 enum Backups {
     static let kept = 14
 
+    /// JSON exports kept with the app's machine-local state, never inside the git repository.
     static func folder(for storePath: String) -> URL {
-        URL(fileURLWithPath: storePath).deletingLastPathComponent().appending(path: "Backups", directoryHint: .isDirectory)
+        _ = storePath
+        return URL.applicationSupportDirectory
+            .appending(path: "OpenBoard", directoryHint: .isDirectory)
+            .appending(path: "Backups", directoryHint: .isDirectory)
     }
 
     static func lastBackup(in defaults: UserDefaults) -> Date? {

@@ -1,4 +1,4 @@
-/* Navy and cream: bold grotesque headings with an italic serif, ruled facts, framed clips. */
+/* Navy and cream: bold grotesque headings with an italic serif, ruled facts, framed stills. */
 :root {
   /* Grain: the tile size sets how coarse it is, the opacity how strong */
   --grain-cream-size: 270px;
@@ -126,7 +126,7 @@ h2 .serif { font-size: 1.07em; }
 .themes-hints li { display: flex; gap: 10px; align-items: baseline; color: var(--muted); font-size: 14.5px; }
 .themes-hints li::before { content: ""; flex: none; width: 6px; height: 6px; border-radius: 50%; background: var(--blue); translate: 0 -2px; }
 .themes-hints b { color: var(--ink); }
-/* Framed like the clips above; the editor floats over the board as the app's popover does */
+/* Framed stills and small interface pieces */
 .themes-stage { position: relative; padding: 14px; border-radius: 22px; background: linear-gradient(140deg, #e7e3ee, #d9d2f1 60%, #ecdcef); box-shadow: var(--shadow), 0 0 0 1px rgba(255, 255, 255, 0.6) inset; }
 
 .mini { position: relative; aspect-ratio: 960 / 560; border-radius: 12px; overflow: hidden; box-shadow: 0 0 0 0.5px rgba(0, 0, 0, 0.2), 0 24px 50px -18px rgba(17, 22, 51, 0.5); font: 12px/1.4 -apple-system, BlinkMacSystemFont, "SF Pro Text", var(--body); --side-text: #2a2340; --side-text-2: rgba(42, 35, 64, 0.6); --side-select: rgba(255, 255, 255, 0.5); --page: rgba(246, 245, 250, 0.95); --page-text: #1d1d1f; --lane: rgba(60, 50, 90, 0.06); --card: #fff; }
@@ -327,4 +327,25 @@ h2 .serif { font-size: 1.07em; }
   .try-note path { stroke-dashoffset: 0; transition: none; }
   .try-note span { opacity: 1; transition: none; }
   .hero-shot { transform: none; transition: none; }
+}
+
+/* Still viewer: the ten shared screenshots, with state and theme controls outside the image. */
+.viewer { padding: 12px; border-radius: 16px; background: rgba(10, 16, 44, 0.94); box-shadow: 0 0 0 1px rgba(255, 255, 255, 0.12), 0 30px 70px -30px rgba(5, 8, 30, 0.6); }
+.viewer-bar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px; margin-bottom: 10px; }
+.viewer-states, .viewer-theme { display: flex; flex-wrap: wrap; gap: 4px; align-items: center; }
+.viewer-theme > span { margin-right: 4px; color: rgba(255, 255, 255, 0.55); font-size: 12.5px; }
+.viewer button { padding: 7px 12px; border: 0; border-radius: 999px; background: rgba(255, 255, 255, 0.05); color: rgba(255, 255, 255, 0.72); font-size: 13px; font-weight: 600; cursor: pointer; transition: background-color 0.15s, color 0.15s; }
+.viewer button:hover { color: #fff; background: rgba(255, 255, 255, 0.12); }
+.viewer button[aria-selected="true"], .viewer button[aria-pressed="true"] { background: #fff; color: var(--navy); }
+.viewer button:focus-visible { outline: 2px solid var(--peri); outline-offset: 2px; }
+.viewer-figure { margin: 0; }
+.viewer-figure img { display: block; width: 100%; aspect-ratio: 16 / 10; object-fit: contain; border-radius: 10px; background: #ecebf1; }
+.viewer-figure figcaption { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 8px 18px; margin: 0 -12px -12px; padding: 10px 16px 12px; border-radius: 0 0 16px 16px; background: rgba(10, 16, 44, 0.94); color: rgba(255, 255, 255, 0.78); font-size: 13px; text-align: left; }
+.viewer-figure figcaption a { color: var(--peri); text-decoration: underline; text-underline-offset: 3px; white-space: nowrap; }
+.file-tree { margin-top: 22px; padding: 14px 16px; border-radius: 14px; background: rgba(255, 255, 255, 0.6); box-shadow: inset 0 0 0 1px rgba(17, 22, 51, 0.08); overflow-x: auto; }
+.file-tree pre { margin: 0; font: 12.5px/1.65 var(--mono); color: var(--ink); }
+.file-tree .c { color: var(--blue); }
+@media (max-width: 620px) {
+  .viewer-bar { align-items: flex-start; flex-direction: column; }
+  .viewer button { padding: 6px 9px; font-size: 12px; }
 }

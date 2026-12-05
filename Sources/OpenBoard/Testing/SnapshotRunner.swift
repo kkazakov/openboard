@@ -7,8 +7,8 @@ import OpenBoardCore
 enum SnapshotRunner {
     static func runIfRequested(model: AppModel) async {
         guard let folder = ProcessInfo.processInfo.environment["APP_SNAPSHOT"] else { return }
-        guard let store = ProcessInfo.processInfo.environment["APP_STORE"], Launch.isTemporary(store) else {
-            log("SNAPSHOT refused: set APP_STORE to a path in /tmp")
+        guard let store = ProcessInfo.processInfo.environment["APP_REPO"], Launch.isTemporary(store) else {
+            log("SNAPSHOT refused: set APP_REPO to a path in /tmp")
             exit(1)
         }
         let output = URL(fileURLWithPath: folder, isDirectory: true)
@@ -489,7 +489,7 @@ enum SnapshotRunner {
         let cli = Bundle.main.bundleURL.appending(path: "Contents/Helpers/openboard")
         let process = Process()
         process.executableURL = cli
-        process.arguments = ["--store", model.storePath, "add", project.key, "Added by an agent", "--status", "doing"]
+        process.arguments = ["--repo", model.storePath, "add", project.key, "Added by an agent", "--status", "doing"]
         process.standardOutput = FileHandle.nullDevice
         do {
             try process.run()

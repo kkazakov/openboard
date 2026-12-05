@@ -1,9 +1,12 @@
 //! The `openboard` command: read and change OpenBoard work items from a shell or an agent.
 //! The app ships it as a link to its own executable, which calls [`run`] when started under that
 //! name; `src/bin/openboard.rs` is the same command for `cargo run` and tests.
+//!
+//! It works on a git-backed repository (default `~/OpenBoard`). Every write commits locally before
+//! the command exits and never pushes; the app and a long-lived MCP server run the worker that does.
 
 use std::io::{BufRead, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use serde_json::Value;
 
@@ -12,9 +15,9 @@ use crate::agent::{self, Command};
 
 /// Runs one command line (the arguments after the program name) and returns its exit status.
 pub fn run(mut args: Vec<String>) -> i32 {
-    let store_path = take_store_option(&mut args)
-        .or_else(|| std::env::var("OPENBOARD_STORE").ok().filter(|path| !path.is_empty()))
-        .unwrap_or_else(default_store);
+    let repo = take_repo_option(&mut args)
+        .or_else(|| std::env::var("OPENBOARD_REPO").ok().filter(|path| !path.is_empty()))
+        .unwrap_or_else(default_repo);
 
     let command = match agent::parse_command(&args) {
         Ok(command) => command,
@@ -28,25 +31,43 @@ pub fn run(mut args: Vec<String>) -> i32 {
         Command::Refused(message) => return fail(&message),
         _ => {}
     }
-    // The app creates the store; an agent pointed at a missing file is most likely a typo.
-    if !std::path::Path::new(&store_path).exists() {
-        return fail(&format!("No OpenBoard data at {store_path}. Open the app once, or pass --store <path>."));
+    if !Path::new(&repo).join(crate::repository::MARKER).is_file() {
+        return fail(&format!(
+            "No OpenBoard repository at {repo}. Create or clone one in the app, or pass --repo <path> to an existing repository."
+        ));
     }
-    let store = match ProjectStore::open(store_path) {
+    let store = match ProjectStore::open(repo.clone()) {
         Ok(store) => store,
         Err(error) => return fail(&error.to_string()),
     };
     match command {
-        Command::Mcp => serve_mcp(&store),
-        Command::Tool(tool, arguments) => match agent::call(&store, tool, &arguments) {
-            Ok(value) => {
-                println!("{}", serde_json::to_string_pretty(&value).unwrap_or_default());
-                0
+        Command::Mcp => {
+            store.start_sync();
+            let status = serve_mcp(&store);
+            let _ = store.shutdown();
+            status
+        }
+        Command::Tool(tool, arguments) => {
+            let result = agent::call(&store, tool, &arguments);
+            if is_write(tool)
+                && let Err(error) = store.commit_now()
+            {
+                return fail(&error.to_string());
             }
-            Err(error) => fail(&error.to_string()),
-        },
+            match result {
+                Ok(value) => {
+                    println!("{}", serde_json::to_string_pretty(&value).unwrap_or_default());
+                    0
+                }
+                Err(error) => fail(&error.to_string()),
+            }
+        }
         Command::Help | Command::Refused(_) => 0,
     }
+}
+
+fn is_write(tool: &str) -> bool {
+    !matches!(tool, "list_projects" | "list_tasks" | "get_task" | "search_tasks")
 }
 
 /// MCP over stdio: one JSON-RPC message per line in, one per line out.
@@ -74,18 +95,15 @@ fn serve_mcp(store: &std::sync::Arc<ProjectStore>) -> i32 {
     0
 }
 
-fn take_store_option(args: &mut Vec<String>) -> Option<String> {
-    let index = args.iter().position(|arg| arg == "--store")?;
+fn take_repo_option(args: &mut Vec<String>) -> Option<String> {
+    let index = args.iter().position(|arg| arg == "--repo")?;
     args.remove(index);
     (index < args.len()).then(|| args.remove(index))
 }
 
-fn default_store() -> String {
+fn default_repo() -> String {
     let home = std::env::var("HOME").map(PathBuf::from).unwrap_or_default();
-    let path = home.join("Library/Application Support/OpenBoard/OpenBoard.sqlite");
-    // Data kept under the app's previous name comes along the first time.
-    let _ = crate::previous::adopt_data(&path);
-    path.to_string_lossy().into_owned()
+    home.join("OpenBoard").to_string_lossy().into_owned()
 }
 
 fn fail(message: &str) -> i32 {

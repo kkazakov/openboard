@@ -3,21 +3,23 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>OpenBoard · A local project manager for the Mac</title>
-  <meta name="description" content="A free, open-source project manager for the Mac: projects as spaces, a board built for one person, live Markdown notes, and agents that can help. Local from the very first launch.">
+  <title>OpenBoard · A git-native project manager for macOS and Linux</title>
+  <meta name="description" content="A free, open-source project manager with a portable Rust core and two native apps: SwiftUI on macOS and GTK4 on Linux. Your work lives in a human-readable git repository you can read, diff, and sync.">
   <meta name="color-scheme" content="light">
   <link rel="icon" type="image/png" href="shared/icons/columns-light.png">
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Bricolage+Grotesque:opsz,wght@12..96,500;12..96,700;12..96,800&family=Instrument+Serif:ital@0;1&family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500&family=Caveat:wght@600&display=swap">
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Bricolage+Grotesque:opsz,wght@12..96,500;12..96,700;12..96,800&family=Instrument+Serif:ital@0;1&family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500&display=swap">
   <link rel="stylesheet" href="styles.css">
 </head>
 <body>
   <svg width="0" height="0" style="position:absolute" aria-hidden="true">
     <symbol id="i-apple" viewBox="0 0 24 24"><path fill="currentColor" d="M16.4 12.6c0-2.4 2-3.6 2.1-3.7-1.2-1.7-3-1.9-3.6-1.9-1.5-.2-3 .9-3.8.9-.8 0-2-.9-3.3-.9-1.7 0-3.3 1-4.1 2.5-1.8 3.1-.5 7.6 1.3 10.1.8 1.2 1.8 2.6 3.1 2.5 1.3-.1 1.7-.8 3.2-.8s1.9.8 3.2.8c1.3 0 2.2-1.2 3-2.4.9-1.4 1.3-2.7 1.3-2.8-.1 0-2.4-.9-2.4-3.3zM14 5.5c.7-.8 1.1-1.9 1-3-1 0-2.1.6-2.8 1.4-.6.7-1.2 1.8-1 2.9 1 .1 2.1-.5 2.8-1.3z"/></symbol>
+    <symbol id="i-linux" viewBox="0 0 24 24"><path fill="currentColor" d="M12 2c2.1 0 3 1.7 3 3.8 0 1.7-.5 2.8-.5 4.4 0 1 .6 1.7 1.4 3 .9 1.5 2.1 3.3 2.1 5.2 0 2.2-2.3 3.6-6 3.6s-6-1.4-6-3.6c0-1.9 1.2-3.7 2.1-5.2.8-1.3 1.4-2 1.4-3 0-1.6-.5-2.7-.5-4.4C9 3.7 9.9 2 12 2zm-2.6 4.1c.4 0 .7.5.7 1.1s-.3 1.1-.7 1.1-.7-.5-.7-1.1.3-1.1.7-1.1zm5.2 0c.4 0 .7.5.7 1.1s-.3 1.1-.7 1.1-.7-.5-.7-1.1.3-1.1.7-1.1zM12 9.2c-1.2 0-2.2.6-2.2 1.3 0 .4.5.6 1.1.8.4.1.8.2 1.1.2.3 0 .7-.1 1.1-.2.6-.2 1.1-.4 1.1-.8 0-.7-1-1.3-2.2-1.3z"/></symbol>
     <symbol id="i-github" viewBox="0 0 24 24"><path fill="currentColor" d="M12 2a10 10 0 0 0-3.2 19.5c.5.1.7-.2.7-.5v-1.7c-2.8.6-3.4-1.3-3.4-1.3-.4-1.2-1.1-1.5-1.1-1.5-.9-.6.1-.6.1-.6 1 .1 1.5 1 1.5 1 .9 1.5 2.4 1.1 2.9.8.1-.6.4-1.1.6-1.3-2.2-.3-4.6-1.1-4.6-5 0-1.1.4-2 1-2.7-.1-.3-.4-1.3.1-2.7 0 0 .8-.3 2.8 1a9.6 9.6 0 0 1 5 0c1.9-1.3 2.8-1 2.8-1 .5 1.4.2 2.4.1 2.7.6.7 1 1.6 1 2.7 0 3.9-2.3 4.7-4.6 5 .4.3.7.9.7 1.9V21c0 .3.2.6.7.5A10 10 0 0 0 12 2Z"/></symbol>
     <symbol id="i-check" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10" fill="currentColor" opacity=".18"/><path d="m7.5 12.3 3 3 6-6.4" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></symbol>
     <symbol id="i-arrow" viewBox="0 0 24 24"><path d="M5 12h13m-5-5 5 5-5 5" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+    <symbol id="i-branch" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><circle cx="6" cy="5" r="2.2"/><circle cx="6" cy="19" r="2.2"/><circle cx="18" cy="8" r="2.2"/><path d="M6 7.2v9.6M8.2 5H13a3 3 0 0 1 3 3v0"/></g></symbol>
     <symbol id="i-notes" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M14 3H6a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V9z"/><path d="M14 3v6h6M8 13h8M8 17h5"/></g></symbol>
     <symbol id="i-code" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="m8 8-4 4 4 4m8-8 4 4-4 4m-6 3 4-14"/></g></symbol>
     <symbol id="i-box" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M21 8 12 3 3 8v8l9 5 9-5z"/><path d="m3 8 9 5 9-5M12 13v8"/></g></symbol>
@@ -27,167 +29,129 @@
     <symbol id="i-backup" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12a9 9 0 1 0 3-6.7L3 8"/><path d="M3 3v5h5M12 7v5l3 2"/></g></symbol>
     <symbol id="i-swap" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M7 4v16m0 0-3-3m3 3 3-3M17 20V4m0 0-3 3m3-3 3 3"/></g></symbol>
     <symbol id="i-list" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M9 6h11M9 12h11M9 18h11"/><circle cx="4.5" cy="6" r="1"/><circle cx="4.5" cy="12" r="1"/><circle cx="4.5" cy="18" r="1"/></g></symbol>
-    <symbol id="i-filter" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M4 6h16M7 12h10M10 18h4"/></g></symbol>
-    <symbol id="i-moon" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M20 14.5A8 8 0 1 1 9.5 4a6.5 6.5 0 0 0 10.5 10.5z"/></g></symbol>
     <symbol id="i-keys" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><rect x="2.5" y="6" width="19" height="12" rx="2"/><path d="M6 10h.01M10 10h.01M14 10h.01M18 10h.01M7 14h10"/></g></symbol>
-    <symbol id="i-glass" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="7" width="18" height="10" rx="5"/><path d="M7 10.5c1-1 2.5-1.5 4-1.5"/></g></symbol>
     <symbol id="i-apps" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><rect x="3.5" y="3.5" width="7" height="7" rx="2"/><rect x="13.5" y="3.5" width="7" height="7" rx="2"/><rect x="3.5" y="13.5" width="7" height="7" rx="2"/><rect x="13.5" y="13.5" width="7" height="7" rx="2"/></g></symbol>
   </svg>
 
   <section class="dark hero" id="top">
     <header class="nav">
       <a class="brand" href="#top"><img src="shared/icons/columns-light.png" alt="" width="28" height="28">OpenBoard</a>
-      <nav aria-label="Sections"><a href="#features">Features</a><a href="#themes">Themes</a><a href="#yours">Your data</a><a href="#build">Developers</a><a href="#faq">FAQ</a><a href="https://github.com/igorsyrbu/openboard" data-fact-href="repo"><svg class="ico"><use href="#i-github"/></svg>GitHub</a></nav>
+      <nav aria-label="Sections"><a href="#features">Features</a><a href="#storage">Storage</a><a href="#yours">Your data</a><a href="#build">Developers</a><a href="#faq">FAQ</a><a href="https://github.com/igorsyrbu/openboard" data-fact-href="repo"><svg class="ico"><use href="#i-github"/></svg>GitHub</a></nav>
       <a class="btn btn-light btn-sm" href="#download"><svg class="ico"><use href="#i-apple"/></svg>Download</a>
     </header>
     <div class="hero-in">
       <img class="hero-icon" src="shared/icons/columns-light.png" alt="" width="88" height="88">
       <h1><span class="sans">Plans in their place.</span> <span class="serif">Clutter out of it.</span></h1>
-      <p class="hero-sub">A free, open-source project manager for the Mac, with projects as spaces, a board built for one person, and nothing to sign up for from the very first launch.</p>
+      <p class="hero-sub">A free, open-source project manager with a portable Rust core and two native apps: SwiftUI on macOS and GTK4 on Linux. Your work lives in a git repository you can read, diff, and sync.</p>
       <div class="btns">
-        <a class="btn btn-light" href="https://github.com/igorsyrbu/openboard/releases/latest/download/OpenBoard.dmg" data-fact-href="dmg"><svg class="ico"><use href="#i-apple"/></svg>Download for Mac</a>
-        <a class="btn btn-ghost" href="https://github.com/igorsyrbu/openboard" data-fact-href="repo"><svg class="ico"><use href="#i-github"/></svg>View on GitHub</a>
+        <a class="btn btn-light" href="https://github.com/igorsyrbu/openboard/releases/latest/download/OpenBoard.dmg" data-fact-href="dmg"><svg class="ico"><use href="#i-apple"/></svg>Download for macOS</a>
+        <a class="btn btn-ghost" href="https://github.com/igorsyrbu/openboard/releases/latest/download/OpenBoard-linux.tar.gz" data-fact-href="linuxTar"><svg class="ico"><use href="#i-linux"/></svg>Linux tarball</a>
       </div>
-      <p class="hero-meta"><a href="https://github.com/igorsyrbu/openboard/releases" data-fact-href="releases">What's new in <span data-fact="version">0.1.0</span></a> · Apple silicon · <span data-fact="macos">macOS 15 or later</span> · <span data-fact="appSize">3.6 MB</span></p>
+      <p class="hero-meta"><a href="https://github.com/igorsyrbu/openboard/releases" data-fact-href="releases">What's new in <span data-fact="version">0.1.0</span></a> · <span data-fact="macos">macOS 15 or later</span> · <span data-fact="linux">GTK4 and libadwaita on Linux</span> · <span data-fact="appSize">2.0 MB</span> Linux binary</p>
     </div>
     <div class="hero-shot">
-      <video data-clip="hero" data-clip-theme="light" data-clip-label="Dragging a card from To Do to In Progress"></video>
+      <div class="viewer" data-viewer>
+        <div class="viewer-bar">
+          <div class="viewer-states" role="tablist" aria-label="Screenshot state">
+            <button type="button" role="tab" id="tab-overview" aria-controls="viewer-figure" aria-selected="true" data-state="overview">Overview</button>
+            <button type="button" role="tab" id="tab-board" aria-controls="viewer-figure" aria-selected="false" tabindex="-1" data-state="board">Board</button>
+            <button type="button" role="tab" id="tab-task-panel" aria-controls="viewer-figure" aria-selected="false" tabindex="-1" data-state="task-panel">Task panel</button>
+            <button type="button" role="tab" id="tab-search" aria-controls="viewer-figure" aria-selected="false" tabindex="-1" data-state="search">Search</button>
+            <button type="button" role="tab" id="tab-settings" aria-controls="viewer-figure" aria-selected="false" tabindex="-1" data-state="settings">Settings</button>
+          </div>
+          <div class="viewer-theme" role="group" aria-label="Screenshots">
+            <span>Screenshots:</span>
+            <button type="button" data-theme="system" aria-pressed="true">System</button>
+            <button type="button" data-theme="light" aria-pressed="false">Light</button>
+            <button type="button" data-theme="dark" aria-pressed="false">Dark</button>
+          </div>
+        </div>
+        <figure class="viewer-figure" id="viewer-figure" role="tabpanel" aria-labelledby="tab-overview">
+          <img id="viewer-image" src="shared/shots/overview-light.png" alt="OpenBoard on Linux: the project overview with progress, tasks due soon, recently completed work, labels, and modules." width="1440" height="900" loading="eager">
+          <figcaption><span id="viewer-caption">The project overview: progress, what is due, and what just shipped.</span> <a id="viewer-link" href="shared/shots/overview-light.png">Full size</a></figcaption>
+        </figure>
+      </div>
     </div>
   </section>
 
   <main>
     <div class="facts">
-      <div><b>Free and open source</b><span>MIT license, no account needed</span></div>
-      <div><b>Built native</b><span>SwiftUI and Liquid Glass on a Rust core</span></div>
-      <div><b>On your Mac</b><span>One SQLite file, export it as JSON</span></div>
-      <div><b>Agents welcome</b><span>A command and an MCP server built in</span></div>
+      <div><b>Portable core</b><span>One Rust engine for both apps, the CLI, and MCP</span></div>
+      <div><b>Two native apps</b><span>SwiftUI on macOS, GTK4 and libadwaita on Linux</span></div>
+      <div><b>Git-native storage</b><span>Projects and tasks as Markdown you can read and diff</span></div>
+      <div><b>Optional remote</b><span>Sync between your machines; never an account</span></div>
     </div>
 
     <div class="marquee dark" aria-hidden="true">
       <div class="marquee-track">
-        <span>Spaces</span><i>✦</i><span>Kanban board</span><i>✦</i><span>⌘K command bar</span><i>✦</i><span>Live Markdown notes</span><i>✦</i><span>History</span><i>✦</i><span>Themes</span><i>✦</i><span>Project icons</span><i>✦</i><span>Agents and MCP</span><i>✦</i><span>JSON export</span><i>✦</i><span>Liquid Glass</span><i>✦</i><span>Daily backups</span><i>✦</i>
-        <span>Spaces</span><i>✦</i><span>Kanban board</span><i>✦</i><span>⌘K command bar</span><i>✦</i><span>Live Markdown notes</span><i>✦</i><span>History</span><i>✦</i><span>Themes</span><i>✦</i><span>Project icons</span><i>✦</i><span>Agents and MCP</span><i>✦</i><span>JSON export</span><i>✦</i><span>Liquid Glass</span><i>✦</i><span>Daily backups</span><i>✦</i>
+        <span>Portable Rust core</span><i>✦</i><span>Git repository</span><i>✦</i><span>Human-readable files</span><i>✦</i><span>Kanban board</span><i>✦</i><span>Task history from git</span><i>✦</i><span>Markdown notes</span><i>✦</i><span>GTK4 on Linux</span><i>✦</i><span>SwiftUI on macOS</span><i>✦</i><span>CLI and MCP</span><i>✦</i><span>Offline-first</span><i>✦</i><span>JSON seed and export</span><i>✦</i><span>No accounts</span><i>✦</i>
+        <span>Portable Rust core</span><i>✦</i><span>Git repository</span><i>✦</i><span>Human-readable files</span><i>✦</i><span>Kanban board</span><i>✦</i><span>Task history from git</span><i>✦</i><span>Markdown notes</span><i>✦</i><span>GTK4 on Linux</span><i>✦</i><span>SwiftUI on macOS</span><i>✦</i><span>CLI and MCP</span><i>✦</i><span>Offline-first</span><i>✦</i><span>JSON seed and export</span><i>✦</i><span>No accounts</span><i>✦</i>
       </div>
     </div>
 
-    <section class="row" id="features">
+    <section class="row" id="storage">
       <div class="row-copy">
-        <p class="eyebrow">Spaces <kbd>⌃1</kbd> <kbd>⌃2</kbd> <kbd>⌃3</kbd></p>
-        <h2>A space for every project you keep.</h2>
-        <p>Each project keeps its own colors, tabs, pins, modules, and labels in the sidebar, with a symbol or an emoji for an icon. Swipe between them on the trackpad and the window changes color under your fingers, or pick one from the dots along the bottom.</p>
-        <div class="tags" aria-hidden="true"><span style="--a:#b5a3f1;--b:#d6aae6">Personal Website</span><span style="--a:#98c6f3;--b:#a6e3d3">Reading List</span><span style="--a:#f6c79c;--b:#f1a3a3">Apartment Move</span></div>
+        <p class="eyebrow">Storage <svg class="ico"><use href="#i-branch"/></svg> <kbd>git</kbd></p>
+        <h2>Your projects are <span class="serif">files you own.</span></h2>
+        <p>Every project is a folder with a <code>project.md</code>. Lanes are folders, every task is a Markdown file with YAML front matter, and archived work moves to <code>_archive/</code>. Notes stay exactly as you wrote them; the folder a task sits in is its lane. Open the repository in any editor, diff a change, or read it on a phone.</p>
+        <div class="file-tree" aria-label="Repository layout">
+          <pre><span class="c">.openboard.json</span>
+<span class="c">personal-website/</span>
+  project.md
+  backlog/
+  to-do/
+    WEB-12.md
+  in-progress/
+  done/
+  _archive/</pre>
+        </div>
       </div>
-      <div class="row-media frame-lilac"><video data-clip="spaces" data-clip-theme="light" data-clip-label="Swiping from one project to the next"></video></div>
+      <div class="row-copy">
+        <p class="eyebrow">History <svg class="ico"><use href="#i-keys"/></svg> <kbd>git log</kbd></p>
+        <h2>Every change, <span class="serif">already recorded.</span></h2>
+        <p>Each logical edit is one commit after a short pause, named after the task and the fields that changed. A task's History is read on demand from <code>git log --follow</code>; there is no history file to maintain. Because it is git, you can inspect, revert, or branch your own work with the tools you already use.</p>
+        <p>Prefer a remote? Point the repository at one and OpenBoard fetches, pulls, and pushes in the background. Offline edits stay committed locally and retry when the remote returns.</p>
+      </div>
+    </section>
+
+    <section class="row row-flip" id="features">
+      <div class="row-copy">
+        <p class="eyebrow">Two native apps <svg class="ico"><use href="#i-apps"/></svg></p>
+        <h2>Native on <span class="serif">both desktops.</span></h2>
+        <p>The macOS app keeps its SwiftUI design. On Linux, OpenBoard is a real GTK4 and libadwaita application: an Adwaita sidebar and header, a Backlog-first Kanban board and list, a trailing task inspector, grouped search, and a native preferences window. Both talk to the same Rust core directly; neither needs a browser engine.</p>
+        <div class="tags" aria-hidden="true"><span style="--a:#b5a3f1;--b:#d6aae6">macOS · SwiftUI</span><span style="--a:#98c6f3;--b:#a6e3d3">Linux · GTK4</span></div>
+      </div>
+      <div class="row-copy">
+        <p class="eyebrow">Board and task panel <svg class="ico"><use href="#i-list"/></svg></p>
+        <h2>Drag it where <span class="serif">it belongs.</span></h2>
+        <p>Backlog comes first, then your own lanes. Drag a card between lanes or reorder it in place; lane and order are saved together. Every drag has a menu alternative. Select a task for its inspector: details, colored labels, due date, and modules on one side; notes with an explicit Source/Preview switch on the other. History loads from git when you open it.</p>
+      </div>
     </section>
 
     <section class="row">
       <div class="row-copy">
-        <p class="eyebrow">Command bar <kbd>⌘K</kbd></p>
-        <h2>Find anything. Run anything.</h2>
-        <p>One bar for every project's work items, modules, and the app's own commands. Words in any order, in any language: “redirect” finds the bug on your website and the mail you have to forward after the move. <kbd>⌘P</kbd> lists every project when you have dozens.</p>
+        <p class="eyebrow">Search <svg class="ico"><use href="#i-keys"/></svg> <kbd>Ctrl K</kbd></p>
+        <h2>Find anything <span class="serif">across every project.</span></h2>
+        <p>One search across projects, tasks, and modules. Words in any order, any script; exact ids rank first. Results are grouped and keyboard operable, and opening one takes you straight to its project, board, and task.</p>
       </div>
-      <div class="row-media frame-sky"><video data-clip="command" data-clip-theme="light" data-clip-label="Searching every project with ⌘K"></video></div>
-    </section>
-
-    <section class="row row-flip">
-      <div class="row-media frame-peach"><video data-clip="board" data-clip-theme="light" data-clip-label="Dragging a card from To Do to In Progress"></video></div>
       <div class="row-copy">
-        <p class="eyebrow">Board <kbd>⌘[</kbd> <kbd>⌘]</kbd></p>
-        <h2>Drag it where it belongs.</h2>
-        <p>Cards lift under your hand, lanes make room, and the card lands exactly where you let go, with nothing jumping. Or don't touch the mouse: <kbd>⌘]</kbd> moves the selected item a lane on, <kbd>⌘↩</kbd> marks it done.</p>
-      </div>
-    </section>
-
-    <section class="row">
-      <div class="row-copy">
-        <p class="eyebrow">Task panel <kbd>⌘O</kbd></p>
-        <h2>Every change, written down.</h2>
-        <p>The selected work item opens beside the board on Liquid Glass. Set its status, type, priority, labels, due date, and module; write notes in Markdown that formats as you type, code blocks included; then read its History, one line per change.</p>
-      </div>
-      <div class="row-media frame-mint"><video data-clip="history" data-clip-theme="light" data-clip-label="Raising a priority, then reading the History tab"></video></div>
-    </section>
-
-    <section class="themes" id="themes">
-      <div class="themes-copy">
-        <p class="eyebrow">Themes <kbd>⇧⌘T</kbd></p>
-        <h2>Your colors, <span class="serif">under your fingers.</span></h2>
-        <p>Every project gets a theme of its own: up to three colors on a field you drag, a light or dark sidebar, how much of it shows, and grain. Try it here; the window follows every move, as it does in the app.</p>
-        <ul class="themes-hints">
-          <li>Drag the big dot to turn the whole set</li>
-          <li><b>+</b> adds a color, up to three</li>
-          <li>The wave is intensity, the dial is grain</li>
-        </ul>
-      </div>
-      <div class="themes-stage" id="theme-stage">
-        <div class="mini" id="mini" aria-label="A small OpenBoard window wearing the theme you set">
-          <div class="mini-bg"></div>
-          <div class="mini-grain"></div>
-          <div class="mini-lights"><i></i><i></i><i></i></div>
-          <aside class="mini-side">
-            <div class="mini-search">Search <span>⌘K</span></div>
-            <p class="mini-row">Overview</p><p class="mini-row on">Board</p><p class="mini-row">Modules</p><p class="mini-row">Labels</p>
-            <p class="mini-head">Pinned</p><p class="mini-row">Contact page</p>
-            <p class="mini-head">Labels</p><p class="mini-row"><i style="background:#e5484d"></i>Design</p><p class="mini-row"><i style="background:#3dbfc9"></i>Content</p>
-          </aside>
-          <div class="mini-page">
-            <div class="mini-headbar"><b>Personal Website</b><span>› Board</span></div>
-            <div class="mini-lanes">
-              <div><p>Backlog</p><i class="short"></i><i></i><i class="short"></i></div>
-              <div><p>To Do</p><i></i><i class="short"></i></div>
-              <div><p>In Progress</p><i></i></div>
-              <div><p>Done</p><i class="short"></i><i></i></div>
-            </div>
-          </div>
-        </div>
-        <div class="editor" id="editor">
-          <div class="try-note" aria-hidden="true">
-            <span>Try it out!</span>
-            <svg viewBox="0 0 210 130" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round">
-              <path pathLength="1" d="M150 -6C214 -12 296 14 330 84c3 6 5.4 12.4 7 19"/>
-              <path pathLength="1" class="try-head" d="M318 86c7 6 13.4 12 19 18.6 2.4-8.4 5.4-16 9-23"/>
-            </svg>
-          </div>
-          <div class="ed-pad">
-            <div class="ed-modes" role="radiogroup" aria-label="Sidebar look">
-              <button type="button" data-mode="auto" aria-label="Follow the system"><svg viewBox="0 0 24 24"><path fill="currentColor" d="M11 3c.4 3.6 2.4 5.6 6 6-3.6.4-5.6 2.4-6 6-.4-3.6-2.4-5.6-6-6 3.6-.4 5.6-2.4 6-6Zm7 9c.2 1.8 1.2 2.8 3 3-1.8.2-2.8 1.2-3 3-.2-1.8-1.2-2.8-3-3 1.8-.2 2.8-1.2 3-3Z"/></svg></button>
-              <button type="button" data-mode="light" aria-label="Light"><svg viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"><circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M4.9 4.9l1.4 1.4m11.4 11.4 1.4 1.4M2 12h2m16 0h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"/></g></svg></button>
-              <button type="button" data-mode="dark" aria-label="Dark"><svg viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round" d="M20 14.5A8 8 0 1 1 9.5 4a6.5 6.5 0 0 0 10.5 10.5z"/></svg></button>
-            </div>
-            <div class="ed-field" id="field"><canvas id="dots"></canvas></div>
-            <div class="ed-count">
-              <button type="button" id="remove" aria-label="Remove the selected color">−</button>
-              <button type="button" id="add" aria-label="Add a color">+</button>
-            </div>
-          </div>
-          <div class="ed-presets">
-            <button type="button" id="prev" aria-label="Previous colors">‹</button>
-            <div id="swatches"></div>
-            <button type="button" id="next" aria-label="Next colors">›</button>
-          </div>
-          <div class="ed-bottom">
-            <div class="ed-wave" id="wave" role="slider" aria-label="Intensity" tabindex="0">
-              <svg viewBox="0 0 160 24" preserveAspectRatio="none"><path d="M4 12 Q 11 2 18 12 T 32 12 T 46 12 T 60 12 T 74 12 T 88 12 T 102 12 T 116 12 T 130 12 T 144 12 T 156 12" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"/></svg>
-              <i id="thumb"></i>
-            </div>
-            <div class="ed-dial" id="dial" role="slider" aria-label="Grain" tabindex="0"><i></i></div>
-          </div>
-        </div>
+        <p class="eyebrow">Sync <svg class="ico"><use href="#i-swap"/></svg></p>
+        <h2>Two machines, <span class="serif">no accounts.</span></h2>
+        <p>Use your own git remote. OpenBoard polls every ten seconds, commits after a short pause, and pushes in the background. When both sides edited the same field, the newer edit wins per field; the discarded document is kept in the app's state folder and the conflict is never a modal dialog. Delete against edit brings the edited task back.</p>
       </div>
     </section>
 
     <section class="only">
-      <p class="eyebrow">Only in OpenBoard</p>
-      <h2>Things your to-do app <span class="serif">can't do.</span></h2>
+      <p class="eyebrow">And the rest</p>
+      <h2>Things a plain to-do list <span class="serif">can't do.</span></h2>
       <div class="only-grid">
         <article class="card">
-          <div class="card-media frame-sky"><video data-clip="agent" data-clip-theme="light" data-clip-label="An agent adding a work item from a terminal"></video></div>
           <h3>Your agents, on your board.</h3>
-          <p>Claude, Codex, or any agent reads and changes work items with the <code>openboard</code> command or its MCP server, by the names you see. The board updates within a second, History records it, and agents archive instead of delete.</p>
+          <p>Claude, Codex, or any agent reads and changes work items with the <code>openboard</code> command or its MCP server, by the names you see. The CLI commits locally and never pushes; a long-lived MCP server runs the same sync worker as the app. Every change lands in History.</p>
         </article>
         <article class="card">
-          <div class="card-media frame-lilac"><video data-clip="icon" data-clip-theme="light" data-clip-label="Picking a project icon, then an emoji"></video></div>
-          <h3>An icon for each project. <kbd>⌃⌘I</kbd></h3>
-          <p>Right-click a project and pick a symbol or an emoji. The page and the dots along the bottom of the sidebar change with it.</p>
+          <h3>No migration, no lock-in.</h3>
+          <p>A fresh install starts with an empty git repository. Import a JSON export to seed it; export everything or one project whenever you like. Daily JSON backups live outside the repository. The old SQLite file is not imported: start clean and bring your JSON across.</p>
         </article>
       </div>
     </section>
@@ -198,39 +162,38 @@
       <div class="band-copy">
         <p class="eyebrow eyebrow-light">Your data</p>
         <h2><span class="sans">Yours before you</span> <span class="serif">change a thing.</span></h2>
-        <p>There's no account, no server, and no network. Everything is one SQLite file in your Library, from the first launch, and leaves only when you export it.</p>
+        <p>There is no account to make. The repository is a normal folder of Markdown files; git is the only runtime store. A remote is optional, and when you use one it is your remote, with your credentials and your history.</p>
         <ul class="checks">
           <li><svg><use href="#i-check"/></svg><b>No account</b><span>Nothing to sign up for, ever</span></li>
-          <li><svg><use href="#i-check"/></svg><b>No network</b><span>The app makes no requests at all</span></li>
-          <li><svg><use href="#i-check"/></svg><b>One file</b><span>SQLite in Application Support</span></li>
+          <li><svg><use href="#i-check"/></svg><b>Readable files</b><span>Project.md, lane folders, one Markdown file per task</span></li>
+          <li><svg><use href="#i-check"/></svg><b>Git history</b><span>Every edit is a commit, and History comes from it</span></li>
+          <li><svg><use href="#i-check"/></svg><b>Optional remote</b><span>Sync between your machines with your own git remote</span></li>
           <li><svg><use href="#i-check"/></svg><b>Export anytime</b><span>All of it, or one project, as JSON</span></li>
-          <li><svg><use href="#i-check"/></svg><b>Daily backups</b><span>A JSON copy each day, kept quietly</span></li>
+          <li><svg><use href="#i-check"/></svg><b>Daily backups</b><span>A JSON copy each day, kept in Application Support</span></li>
           <li><svg><use href="#i-check"/></svg><b>Archive, not delete</b><span>Off the board, history kept, back in a click</span></li>
-          <li><svg><use href="#i-check"/></svg><b>History</b><span>Every edit, with the time it happened</span></li>
-          <li><svg><use href="#i-check"/></svg><b>Import</b><span>Merged with what you have, or replacing it</span></li>
+          <li><svg><use href="#i-check"/></svg><b>Offline first</b><span>Commits stay local and pushes retry without prompts</span></li>
         </ul>
       </div>
-      <div class="band-media"><video data-clip="history" data-clip-theme="light" data-clip-label="A work item's History, one line per change"></video></div>
     </div>
   </section>
 
   <main>
     <section class="rest">
-      <p class="eyebrow">And the rest</p>
-      <h2>Everything you'd expect, <span class="serif">already there.</span></h2>
+      <p class="eyebrow">Everything you'd expect</p>
+      <h2>Already there, <span class="serif">in both apps.</span></h2>
       <div class="rest-grid">
-        <div><svg><use href="#i-notes"/></svg><b>Live Markdown notes</b><span>The line you're on shows its Markdown; the rest reads formatted.</span></div>
-        <div><svg><use href="#i-code"/></svg><b>Code blocks</b><span>Fenced blocks with syntax colors for about 25 languages and a copy button.</span></div>
+        <div><svg><use href="#i-notes"/></svg><b>Markdown notes</b><span>Source editing with an explicit rendered preview.</span></div>
+        <div><svg><use href="#i-code"/></svg><b>Fenced code</b><span>Headings, lists, checklists, quotes, and code render natively.</span></div>
         <div><svg><use href="#i-box"/></svg><b>Modules</b><span>Group work like an epic and see how far each one is.</span></div>
         <div><svg><use href="#i-tag"/></svg><b>Labels</b><span>Colored, per project, with their own page of progress.</span></div>
-        <div><svg><use href="#i-pin"/></svg><b>Pins</b><span>Keep a work item or module at the top of its project's sidebar.</span></div>
+        <div><svg><use href="#i-pin"/></svg><b>Pins</b><span>Keep a task, cycle, or module at the top of its project.</span></div>
         <div><svg><use href="#i-archive"/></svg><b>Archive</b><span>Done with it? It leaves the board and waits, history and all.</span></div>
-        <div><svg><use href="#i-list"/></svg><b>List or Kanban</b><span>The same work items as lanes or rows, with filters and display options.</span></div>
-        <div><svg><use href="#i-moon"/></svg><b>Light and dark</b><span>The app, each project's sidebar, and the Dock icon each pick their own.</span></div>
-        <div><svg><use href="#i-keys"/></svg><b>Keyboard everywhere</b><span>Every action has a menu item and a shortcut.</span></div>
-        <div><svg><use href="#i-glass"/></svg><b>Liquid Glass</b><span>Buttons, menus, and panels in the look of macOS 26.</span></div>
-        <div><svg><use href="#i-apps"/></svg><b>Ten app icons</b><span>Black and white, in a light or dark look, chosen in Settings.</span></div>
-        <div><svg><use href="#i-backup"/></svg><b>Right where you left it</b><span>The window, the project, and the tab you had open come back.</span></div>
+        <div><svg><use href="#i-list"/></svg><b>List or Kanban</b><span>The same work items as lanes or rows.</span></div>
+        <div><svg><use href="#i-branch"/></svg><b>Git-native</b><span>Diff, branch, and back up with ordinary git tools.</span></div>
+        <div><svg><use href="#i-keys"/></svg><b>Keyboard everywhere</b><span>Search, new task, new project, settings, and quit.</span></div>
+        <div><svg><use href="#i-swap"/></svg><b>Sync state</b><span>See synced, pending, offline, or a retryable error.</span></div>
+        <div><svg><use href="#i-apps"/></svg><b>Project icons</b><span>An emoji or symbol and a color for each project.</span></div>
+        <div><svg><use href="#i-backup"/></svg><b>Right where you left it</b><span>The window, project, and task come back.</span></div>
       </div>
     </section>
 
@@ -238,31 +201,32 @@
       <p class="eyebrow">Benchmark</p>
       <h2>Light enough to <span class="serif">leave open all day.</span></h2>
       <div class="bench-grid">
-        <div><b data-fact="appSize">3.6 MB</b><span>the whole app</span></div>
-        <div><b data-fact="idleCpu">0.03%</b><span>CPU when idle</span></div>
-        <div><b data-fact="idleRam">45 MB</b><span>memory when idle</span></div>
+        <div><b data-fact="appSize">2.0 MB</b><span>the Linux binary</span></div>
+        <div><b data-fact="idleCpu">0.20%</b><span>CPU when idle</span></div>
+        <div><b data-fact="idleRam">269 MB</b><span>memory when idle</span></div>
         <div><b data-fact="accounts">0</b><span>accounts to make</span></div>
       </div>
-      <p class="bench-note">Tested on a MacBook Air with M1 and 16 GB of RAM, with sample data; CPU and memory measured a minute after launch.</p>
+      <p class="bench-note">Measured on Linux (CachyOS, GNOME Wayland) with the sample data: the release <code>openboard-gtk</code> binary, then CPU and memory during a 10-second idle sample after the app settled from its 8-second startup. macOS figures differ; the same Rust core and SwiftUI app are used.</p>
     </section>
 
     <section class="dev" id="build">
       <div class="dev-in">
         <div class="dev-copy">
           <p class="eyebrow eyebrow-light">For developers</p>
-          <h2><span class="sans">Build it in a minute,</span> <span class="serif">no Xcode.</span></h2>
-          <p>A Rust core holds the data and every rule; a SwiftUI app draws the window. It builds with the Command Line Tools and Rust, and the agent command comes with it. A fork is a few files away from your own app.</p>
-          <div class="pills"><span>Rename the app</span><span>Change the defaults</span><span>Add a field</span><span>Write your own agent tool</span></div>
+          <h2><span class="sans">One core,</span> <span class="serif">two native shells.</span></h2>
+          <p>A portable Rust core holds the files, rules, git transport, sync, search, history, and JSON import. SwiftUI and GTK4 are thin native shells over it. The CLI and MCP server use the same store.</p>
+          <div class="pills"><span>Read the repository layout</span><span>Add a field</span><span>Write an agent tool</span><span>Build the Linux tarball</span></div>
           <a class="dev-link" href="https://github.com/igorsyrbu/openboard#build-from-source" data-fact-href="build">Read the build steps <svg><use href="#i-arrow"/></svg></a>
         </div>
         <div class="term" aria-label="Terminal">
           <div class="term-bar"><i></i><i></i><i></i><span>Terminal</span></div>
-          <pre><span class="c"># Command Line Tools and Rust, then</span>
+          <pre><span class="c"># Linux: GTK4 and libadwaita, then</span>
 git clone https://github.com/igorsyrbu/openboard
 cd openboard
-./build.sh --open
-<span class="ok">✓ installed ~/Applications/OpenBoard.app</span>
-openboard help</pre>
+cargo build --release --manifest-path gtk/Cargo.toml
+<span class="ok">✓ gtk/target/release/openboard-gtk</span>
+tools/linux-package.sh
+openboard --repo ~/OpenBoard projects</pre>
         </div>
       </div>
     </section>
@@ -274,12 +238,13 @@ openboard help</pre>
         <p>Something else? <a href="https://github.com/igorsyrbu/openboard/issues" data-fact-href="repo">Ask on GitHub</a>.</p>
       </div>
       <dl class="faq-list">
-        <dt>Is it really free?</dt><dd>Yes. It's open source under the MIT license, with no paid tier and no account.</dd>
-        <dt>Why does macOS stop it the first time?</dt><dd>The app isn't notarized by Apple yet, so the first time you open it, go to System Settings › Privacy &amp; Security and click Open Anyway. After that it opens like any other app. Or build it from source.</dd>
-        <dt>Where does my data live?</dt><dd>In <code>~/Library/Application Support/OpenBoard/</code>, one SQLite file with a JSON backup each day. Export it from the File menu whenever you like.</dd>
-        <dt>How do agents use it?</dt><dd>Run <code>openboard help</code>, or add the MCP server: <code>claude mcp add openboard -- openboard mcp</code>. The guide is built into the command, so any agent can read it.</dd>
-        <dt>Does it update itself?</dt><dd>That comes in a later release. For now, download the new DMG and replace the app; your data stays put.</dd>
-        <dt>Does it work with a team?</dt><dd>No, on purpose: it's for one person's projects. Share a project by exporting it as JSON.</dd>
+        <dt>Is it really free?</dt><dd>Yes. It is open source under the MIT license, with no paid tier and no account.</dd>
+        <dt>Where does my data live?</dt><dd>In the git repository you choose, usually <code>~/OpenBoard</code>. Each project is a folder of Markdown files; <code>.openboard.json</code> marks the root. Daily JSON backups live in Application Support, outside the repository.</dd>
+        <dt>Do I need a server?</dt><dd>No. A local repository is the whole app. A git remote is optional and only used for syncing between your own machines.</dd>
+        <dt>What about my old SQLite data?</dt><dd>There is no SQLite migration. Start with a fresh repository and import a JSON export to seed it; the sample data file shows the format.</dd>
+        <dt>How do agents use it?</dt><dd>Run <code>openboard help</code>, or add the MCP server: <code>claude mcp add openboard -- openboard mcp</code>. The CLI commits but does not push; the app and a long-lived MCP server run the sync worker.</dd>
+        <dt>Why does macOS stop it the first time?</dt><dd>The macOS app is not notarized yet; open System Settings › Privacy &amp; Security and click Open Anyway once. On Linux, the tarball needs GTK4, libadwaita, and git from your distribution.</dd>
+        <dt>Does it work with a team?</dt><dd>It is built for one person's projects. You can share a repository or a JSON export, but there are no members, roles, or analytics.</dd>
       </dl>
     </section>
   </main>
@@ -287,15 +252,16 @@ openboard help</pre>
   <section class="dark get" id="download">
     <img class="get-icon" src="shared/icons/columns-light.png" alt="" width="72" height="72">
     <h2><span class="sans">Give your plans</span> <span class="serif">a home.</span></h2>
-    <p class="get-sub">Free, open source, and yours. Download it, or build it from the source in about a minute.</p>
+    <p class="get-sub">Free, open source, and yours. Download the macOS DMG or the Linux tarball, or build from source.</p>
     <div class="btns">
-      <a class="btn btn-light" href="https://github.com/igorsyrbu/openboard/releases/latest/download/OpenBoard.dmg" data-fact-href="dmg"><svg class="ico"><use href="#i-apple"/></svg>Download for Mac</a>
+      <a class="btn btn-light" href="https://github.com/igorsyrbu/openboard/releases/latest/download/OpenBoard.dmg" data-fact-href="dmg"><svg class="ico"><use href="#i-apple"/></svg>Download for macOS</a>
+      <a class="btn btn-ghost" href="https://github.com/igorsyrbu/openboard/releases/latest/download/OpenBoard-linux.tar.gz" data-fact-href="linuxTar"><svg class="ico"><use href="#i-linux"/></svg>Linux tarball</a>
     </div>
-    <p class="get-meta">Version <span data-fact="version">0.1.0</span> · Apple silicon · <span data-fact="macos">macOS 15 or later</span> · <a href="https://github.com/igorsyrbu/openboard/releases" data-fact-href="releases">All releases</a><br>Rather build it? <a href="https://github.com/igorsyrbu/openboard#build-from-source" data-fact-href="build">Follow the build steps</a></p>
+    <p class="get-meta">Version <span data-fact="version">0.1.0</span> · <span data-fact="macos">macOS 15 or later</span> · <span data-fact="linux">GTK4 and libadwaita</span> · <a href="https://github.com/igorsyrbu/openboard/releases" data-fact-href="releases">All releases</a><br>Rather build it? <a href="https://github.com/igorsyrbu/openboard#build-from-source" data-fact-href="build">Follow the build steps</a></p>
     <ol class="steps">
-      <li><span>1</span><b>Install</b><p>Open the DMG and drag OpenBoard into Applications.</p></li>
-      <li><span>2</span><b>Open it once</b><p>In System Settings › Privacy &amp; Security, click Open Anyway. Only the first time.</p></li>
-      <li><span>3</span><b>Move in</b><p>Make your first project and pick its colors, or File › Import a JSON export.</p></li>
+      <li><span>1</span><b>Install</b><p>Open the DMG on macOS, or unpack the Linux tarball and run <code>bin/openboard-gtk</code>.</p></li>
+      <li><span>2</span><b>Choose a repository</b><p>Create one in <code>~/OpenBoard</code>, clone your own remote, or open an existing folder.</p></li>
+      <li><span>3</span><b>Move in</b><p>Make your first project, or import a JSON export to seed the repository.</p></li>
     </ol>
     <footer class="foot">
       <span><img src="shared/icons/columns-light.png" alt="" width="16" height="16">OpenBoard · Free software under the MIT license</span>
@@ -304,8 +270,6 @@ openboard help</pre>
   </section>
 
   <script src="shared/facts.js"></script>
-  <script src="shared/clips.js" defer></script>
-  <script src="theme.js" defer></script>
   <script src="main.js" defer></script>
   <!-- Cloudflare Web Analytics -->
   <script type="module" src="https://static.cloudflareinsights.com/beacon.min.js" data-cf-beacon='{"token": "1c900a6c1a114c09b7ed31b19aacb445"}'></script>

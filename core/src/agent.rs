@@ -577,7 +577,7 @@ pub enum Command {
     Refused(String),
 }
 
-/// Turns `openboard edit WEB-12 --title X --add-label Bug` into a tool and its arguments. `--store`
+/// Turns `openboard edit WEB-12 --title X --add-label Bug` into a tool and its arguments. `--repo`
 /// is taken out before this.
 pub fn parse_command(args: &[String]) -> Result<Command, CoreError> {
     let Some((command, rest)) = args.split_first() else { return Ok(Command::Help) };
@@ -712,10 +712,9 @@ mod tests {
     }
 
     use super::*;
-    use crate::store::IN_MEMORY;
-
     fn store() -> Arc<ProjectStore> {
-        let store = ProjectStore::open(IN_MEMORY.into()).unwrap();
+        let path = std::env::temp_dir().join(format!("openboard-agent-{}", uuid::Uuid::new_v4())).join("repo");
+        let store = ProjectStore::create(path.to_string_lossy().into_owned(), None, None).unwrap();
         let project = store.create_project("Website".into()).unwrap();
         let project = store.update_project(Project { key: "WEB".into(), ..project }).unwrap();
         store.create_label(project.id.clone(), "Bug".into(), "red".into()).unwrap();
@@ -761,6 +760,7 @@ mod tests {
         assert_eq!(updated["status"], "doing");
         assert_eq!(updated["due"], Value::Null);
 
+        store.commit_now().unwrap();
         let task = run(&store, "get_task", json!({ "id": "WEB-1" })).unwrap();
         let fields: Vec<&str> =
             task["history"].as_array().unwrap().iter().filter_map(|c| c["field"].as_str()).collect();

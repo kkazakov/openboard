@@ -1,4 +1,4 @@
-//! ⌘K search across every active project.
+//! ⌘K search across every active project, over the loaded workspace (no SQL).
 //!
 //! The query is split into words. A result matches when every word is found somewhere on it: a task's
 //! title, notes, id (`WEB-12`), labels, module, or its project's name and key. At least one word
@@ -9,11 +9,8 @@
 
 use std::collections::HashMap;
 
-use rusqlite::Connection;
-
-use crate::db;
-use crate::error::CoreError;
 use crate::model::{Module, Project, TaskItem, TaskStatus};
+use crate::repository::Workspace;
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, uniffi::Record)]
 pub struct SearchResults {
@@ -25,16 +22,15 @@ pub struct SearchResults {
 /// Projects and modules are capped at this many each; tasks at the caller's limit.
 const MAX_OTHER_RESULTS: usize = 8;
 
-pub(crate) fn search(conn: &Connection, query: &str, limit: u32) -> Result<SearchResults, CoreError> {
+pub(crate) fn search(workspace: &Workspace, query: &str, limit: u32) -> SearchResults {
     let words: Vec<String> = query.split_whitespace().map(str::to_lowercase).collect();
     if words.is_empty() {
-        return Ok(SearchResults::default());
+        return SearchResults::default();
     }
-    let projects = db::projects(conn, false)?;
     let mut results = SearchResults::default();
     let mut scored_tasks: Vec<(i64, TaskItem)> = Vec::new();
 
-    for project in &projects {
+    for project in workspace.projects.iter().filter(|project| !project.archived) {
         let project_text = [project.name.to_lowercase(), project.key.to_lowercase()];
         let in_project = |word: &str| project_text.iter().any(|text| text.contains(word));
 
@@ -42,9 +38,14 @@ pub(crate) fn search(conn: &Connection, query: &str, limit: u32) -> Result<Searc
             results.projects.push(project.clone());
         }
 
-        let labels: HashMap<String, String> =
-            db::labels(conn, &project.id)?.into_iter().map(|label| (label.id, label.name.to_lowercase())).collect();
-        let modules = db::modules(conn, Some(&project.id))?;
+        let labels: HashMap<String, String> = workspace
+            .labels
+            .iter()
+            .filter(|label| label.project_id == project.id)
+            .map(|label| (label.id.clone(), label.name.to_lowercase()))
+            .collect();
+        let modules: Vec<Module> =
+            workspace.modules.iter().filter(|module| module.project_id == project.id).cloned().collect();
         let module_names: HashMap<&str, String> =
             modules.iter().map(|module| (module.id.as_str(), module.name.to_lowercase())).collect();
 
@@ -57,8 +58,11 @@ pub(crate) fn search(conn: &Connection, query: &str, limit: u32) -> Result<Searc
             }
         }
 
-        for task in db::tasks_in_project(conn, &project.id)? {
-            let id = format!("{}-{}", project.key, task.number).to_lowercase();
+        let tasks = workspace.active_tasks_of(&project.id);
+        let lanes: HashMap<&str, &crate::model::Lane> =
+            workspace.lanes.iter().map(|lane| (lane.id.as_str(), lane)).collect();
+        for task in tasks {
+            let id = task.id.to_lowercase();
             let title = task.title.to_lowercase();
             let notes = task.notes.to_lowercase();
             let task_labels: Vec<&str> =
@@ -98,8 +102,9 @@ pub(crate) fn search(conn: &Connection, query: &str, limit: u32) -> Result<Searc
                 hits_task |= hit > 1;
                 score += hit;
             }
+            let status = lanes.get(task.lane_id.as_str()).map(|lane| lane.status).unwrap_or(task.status);
             if all_found && hits_task {
-                if task.status != TaskStatus::Done {
+                if status != TaskStatus::Done {
                     score += 5;
                 }
                 scored_tasks.push((score, task));
@@ -114,5 +119,5 @@ pub(crate) fn search(conn: &Connection, query: &str, limit: u32) -> Result<Searc
     results.tasks = scored_tasks.into_iter().take(limit as usize).map(|(_, task)| task).collect();
     results.projects.truncate(MAX_OTHER_RESULTS);
     results.modules.truncate(MAX_OTHER_RESULTS);
-    Ok(results)
+    results
 }

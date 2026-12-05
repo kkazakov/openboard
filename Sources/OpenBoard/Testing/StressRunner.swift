@@ -89,7 +89,7 @@ enum StressRunner {
     static func runIfRequested(model: AppModel) async {
         let environment = ProcessInfo.processInfo.environment
         guard let rounds = environment["APP_STRESS"].flatMap(Int.init),
-              let store = environment["APP_STORE"], Launch.isTemporary(store)
+              let store = environment["APP_REPO"], Launch.isTemporary(store)
         else { return }
         let named = Set((environment["APP_STRESS_ONLY"] ?? "").split(separator: ",").map(String.init))
         let chosen = actions.filter { named.isEmpty ? $0.isEveryday : named.contains($0.name) }

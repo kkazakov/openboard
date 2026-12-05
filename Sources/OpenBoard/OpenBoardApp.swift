@@ -5,21 +5,24 @@ import SwiftUI
 struct OpenBoardApp: App {
     @NSApplicationDelegateAdaptor private var appDelegate: AppDelegate
     @ViewState private var launch = Launch.start()
+    @ViewState private var setupModel: AppModel?
 
     var body: some Scene {
         Window("OpenBoard", id: "main") {
             Group {
-                switch launch {
-                case .ready(let model):
+                if let model = setupModel {
                     ContentView(model: model)
-                        .runsTestTools(model)
-                case .failed(let message):
-                    ContentUnavailableView(
-                        "Can’t Open Your Data",
-                        systemImage: "exclamationmark.triangle",
-                        description: Text(message)
-                    )
-                    .frame(minWidth: 480, minHeight: 320)
+                        .runsTestTools(model: model)
+                } else {
+                    switch launch {
+                    case .ready(let model):
+                        ContentView(model: model)
+                            .runsTestTools(model: model)
+                    case .needsSetup(let message):
+                        RepositoryBootstrapView(reason: message) { model in
+                            setupModel = model
+                        }
+                    }
                 }
             }
             .modifier(Themed())
@@ -29,11 +32,13 @@ struct OpenBoardApp: App {
         .windowStyle(.hiddenTitleBar)
         .restorationBehavior(.disabled)
         .commands {
-            AppCommands(model: launch.model)
+            AppCommands(model: setupModel ?? launch.model)
         }
 
         Settings {
-            SettingsView(model: launch.model)
+            SettingsView(model: setupModel ?? launch.model) { model in
+                setupModel = model
+            }
                 .modifier(Themed())
                 .defaultAppStorage(Launch.defaults)
         }
@@ -48,23 +53,29 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
         true
     }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        Launch.current?.shutdown()
+    }
 }
 
 enum Launch {
     case ready(AppModel)
-    case failed(String)
+    case needsSetup(String)
 
     var model: AppModel? {
         guard case .ready(let model) = self else { return nil }
         return model
     }
 
-    private static let testStore: String? = ProcessInfo.processInfo.environment["APP_STORE"]
+    private static let testRepo: String? = ProcessInfo.processInfo.environment["APP_REPO"]
+    @MainActor static var current: AppModel?
+    @MainActor static var lastFailure: String?
 
-    /// Test runs (a store in /tmp) get their own, freshly cleared settings, so they never touch the user's.
+    /// Test runs (a repository in /tmp) get their own, freshly cleared settings, so they never touch the user's.
     static let defaults: UserDefaults = {
         let defaults: UserDefaults
-        if let testStore, isTemporary(testStore) {
+        if let testRepo, isTemporary(testRepo) {
             let suite = "com.igorsyrbu.openboard.test"
             defaults = UserDefaults(suiteName: suite) ?? .standard
             defaults.removePersistentDomain(forName: suite)
@@ -75,57 +86,50 @@ enum Launch {
             }
         } else {
             defaults = .standard
-            adoptPreviousSettings(into: defaults)
         }
         SettingKey.registerDefaults(in: defaults)
         return defaults
     }()
 
-    static func start() -> Launch {
+    @MainActor static func start() -> Launch {
         let environment = ProcessInfo.processInfo.environment
-        let path = testStore ?? defaultStorePath()
-        // Data kept under the app's previous name (OpenAgile) comes along the first time.
-        if testStore == nil { _ = adoptPreviousData(storePath: path) }
+        let path = testRepo ?? configuredRepoPath()
         do {
             let store = try ProjectStore.open(path: path)
             if environment["APP_SEED"] == "1" {
-                guard let testStore, isTemporary(testStore) else {
-                    return .failed("Sample data is only written to a store in /tmp (set APP_STORE).")
+                guard let testRepo, isTemporary(testRepo) else {
+                    return .needsSetup("Sample data is only written to a repository in /tmp (set APP_REPO).")
                 }
                 try TestTools.seed(store)
             }
             let model = AppModel(store: store, storePath: path, defaults: defaults)
-            if testStore == nil {
+            if testRepo == nil {
                 Backups.runIfDue(model: model)
             }
+            current = model
             return .ready(model)
         } catch {
-            return .failed(error.userMessage)
+            return .needsSetup(error.userMessage)
         }
     }
 
-    /// Started on a store in /tmp: tests, seed data, and snapshots.
-    static var isTest: Bool { testStore.map(isTemporary) ?? false }
+    static var suggestedRepoPath: String {
+        FileManager.default.homeDirectoryForCurrentUser
+            .appending(path: "OpenBoard", directoryHint: .isDirectory)
+            .path(percentEncoded: false)
+    }
+
+    static func configuredRepoPath() -> String {
+        if let stored = defaults.string(forKey: SettingKey.repoPath), !stored.isEmpty { return stored }
+        let suggested = suggestedRepoPath
+        defaults.set(suggested, forKey: SettingKey.repoPath)
+        return suggested
+    }
+
+    /// Started on a repository in /tmp: tests, seed data, and snapshots.
+    static var isTest: Bool { testRepo.map(isTemporary) ?? false }
 
     static func isTemporary(_ path: String) -> Bool {
         path.hasPrefix("/tmp/") || path.hasPrefix("/private/tmp/")
-    }
-
-    /// Settings kept under the app's previous name (OpenAgile) come along once; ones already set stay.
-    private static func adoptPreviousSettings(into defaults: UserDefaults) {
-        let adopted = "adoptedPreviousSettings"
-        guard !defaults.bool(forKey: adopted),
-              let previous = defaults.persistentDomain(forName: "com.igorsyrbu.openagile") else { return }
-        for (key, value) in previous where defaults.object(forKey: key) == nil {
-            defaults.set(value, forKey: key)
-        }
-        defaults.set(true, forKey: adopted)
-    }
-
-    private static func defaultStorePath() -> String {
-        URL.applicationSupportDirectory
-            .appending(path: "OpenBoard", directoryHint: .isDirectory)
-            .appending(path: "OpenBoard.sqlite")
-            .path(percentEncoded: false)
     }
 }

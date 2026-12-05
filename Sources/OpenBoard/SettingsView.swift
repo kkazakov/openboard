@@ -2,11 +2,12 @@ import AppKit
 import SwiftUI
 
 enum SettingsTab: String, CaseIterable {
-    case general, appearance, sidebar, board, data, icon
+    case general, appearance, sidebar, board, repository, data, icon
 }
 
 struct SettingsView: View {
     let model: AppModel?
+    var onRepositoryChanged: (AppModel) -> Void = { _ in }
     @AppStorage(SettingKey.settingsTab) private var tab: SettingsTab = .general
 
     var body: some View {
@@ -23,6 +24,9 @@ struct SettingsView: View {
             BoardSettings()
                 .tabItem { Label("Board", systemImage: "rectangle.split.3x1") }
                 .tag(SettingsTab.board)
+            RepositorySettings(model: model, onRepositoryChanged: onRepositoryChanged)
+                .tabItem { Label("Repository", systemImage: "arrow.triangle.2.circlepath") }
+                .tag(SettingsTab.repository)
             DataSettings(model: model)
                 .tabItem { Label("Data", systemImage: "externaldrive") }
                 .tag(SettingsTab.data)
@@ -289,6 +293,79 @@ private struct BoardSettings: View {
     }
 }
 
+private struct RepositorySettings: View {
+    let model: AppModel?
+    let onRepositoryChanged: (AppModel) -> Void
+    @ViewState private var showingBootstrap = false
+    @AppStorage(SettingKey.repoPath) private var path = ""
+    @AppStorage(SettingKey.repoRemote) private var remote = ""
+    @AppStorage(SettingKey.repoBranch) private var branch = ""
+    @AppStorage(SettingKey.repoPollSeconds) private var pollSeconds = 10
+    @ViewState private var status = ""
+
+    var body: some View {
+        Form {
+            if let model {
+                Section {
+                    LabeledContent("Repository") {
+                        Text(model.storePath)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                            .textSelection(.enabled)
+                            .foregroundStyle(.secondary)
+                    }
+                    LabeledContent("Sync") { Text(status).foregroundStyle(.secondary) }
+                    Button("Sync Now") {
+                        model.syncNow()
+                        refresh()
+                    }
+                    Button("Create, Clone, or Open Another Repository…") {
+                        showingBootstrap = true
+                    }
+                }
+                Section {
+                    TextField("Remote (optional)", text: $remote)
+                    TextField("Branch (optional)", text: $branch)
+                    Stepper("Poll every \(pollSeconds) seconds", value: $pollSeconds, in: 1...3600)
+                    Button("Apply") {
+                        model.configureSync(remote: remote, branch: branch, pollSeconds: pollSeconds)
+                        refresh()
+                    }
+                } footer: {
+                    Text("The remote and branch are optional. Changes commit locally after a short pause; the app fetches, pulls, and pushes in the background. Discarded conflict copies are kept in Application Support › OpenBoard › state.")
+                        .foregroundStyle(.secondary)
+                }
+            } else {
+                Text("Open a repository first.")
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .formStyle(.grouped)
+        .onAppear { refresh() }
+        .sheet(isPresented: $showingBootstrap) {
+            RepositoryBootstrapView(reason: nil) { model in
+                showingBootstrap = false
+                onRepositoryChanged(model)
+            }
+            .frame(minWidth: 620, minHeight: 620)
+        }
+    }
+
+    private func refresh() {
+        guard let model else { return }
+        let current = model.store.syncStatus()
+        status = switch current.state {
+        case .local: "Local only: no remote"
+        case .syncing: "Syncing…"
+        case .synced: "Synced"
+        case .pending: "Commits pending"
+        case .offline: "Offline: changes are safe locally"
+        case .error: current.message.isEmpty ? "Needs attention" : current.message
+        }
+        path = model.storePath
+    }
+}
+
 private struct DataSettings: View {
     let model: AppModel?
     @AppStorage(SettingKey.automaticBackups) private var automaticBackups = true
@@ -298,7 +375,7 @@ private struct DataSettings: View {
         Form {
             if let model {
                 Section {
-                    LabeledContent("Data file") {
+                    LabeledContent("Repository") {
                         Text(model.storePath)
                             .lineLimit(1)
                             .truncationMode(.middle)
@@ -325,7 +402,7 @@ private struct DataSettings: View {
                         Button("Back Up Now") { Backups.backUp(model: model) }
                     }
                 } footer: {
-                    Text("Backups are JSON exports kept next to your data. The newest \(Backups.kept) are kept.")
+                    Text("Backups are JSON exports kept in Application Support. The newest \(Backups.kept) are kept; the git repository is the source of truth.")
                         .foregroundStyle(.secondary)
                 }
                 Section {

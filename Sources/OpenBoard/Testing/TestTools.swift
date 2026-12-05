@@ -4,7 +4,7 @@ import SwiftUI
 /// The snapshot runner (`APP_SNAPSHOT`), the stress runner (`APP_STRESS`), and sample data (`APP_SEED`)
 /// are compiled only with test tools: `./build.sh` has them, a shipped build (`--dmg`) leaves them out.
 enum TestTools {
-    /// Fills an empty store with the sample projects.
+    /// Fills an empty repository with the sample projects.
     static func seed(_ store: ProjectStore) throws {
         #if TEST_TOOLS
         try SeedData.fillIfEmpty(store)

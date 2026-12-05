@@ -2,18 +2,19 @@ uniffi::setup_scaffolding!();
 
 pub mod agent;
 pub mod cli;
-mod db;
 mod error;
+mod git;
 mod model;
-pub mod previous;
+mod repository;
 mod search;
 mod store;
+mod sync;
 mod transfer;
 
 pub use error::CoreError;
 pub use model::{
-    Cycle, Lane, Module, NewProject, Pin, PinKind, Priority, Project, TaskChange, TaskItem, TaskKind, TaskLabel,
-    TaskStatus, ThemeMode,
+    Cycle, Lane, Module, NewProject, Pin, PinKind, Priority, Project, SyncState, SyncStatus, TaskChange, TaskItem,
+    TaskKind, TaskLabel, TaskStatus, ThemeMode,
 };
 pub use search::SearchResults;
 pub use store::ProjectStore;

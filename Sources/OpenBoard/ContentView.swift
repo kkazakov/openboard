@@ -76,6 +76,23 @@ struct ContentView: View {
             }
         }
         .animation(.snappy(duration: 0.18), value: model.isSearching)
+        .overlay(alignment: .top) {
+            if let message = model.syncBannerMessage {
+                HStack(spacing: 10) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .foregroundStyle(.orange)
+                    Text(message)
+                        .font(.callout)
+                        .lineLimit(2)
+                    Spacer()
+                    Button("Retry") { model.syncNow() }
+                }
+                .padding(12)
+                .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                .padding(.top, 14)
+                .padding(.horizontal, 24)
+            }
+        }
         .onReceive(NotificationCenter.default.publisher(for: NSWindow.didEnterFullScreenNotification)) { _ in
             isFullScreen = true
         }

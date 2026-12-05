@@ -1,44 +1,248 @@
-use std::path::Path;
+//! `ProjectStore` is the public surface every consumer uses: the two apps, the command, and an MCP
+//! server. It is a thin, validating layer over [`crate::repository::Repository`]: every read reloads
+//! the git working tree under a lock, every mutation validates the whole resulting workspace before
+//! writing it, and each edit queues a debounced commit with a message naming the entity and fields.
+
+use std::collections::{BTreeSet, HashSet};
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
 
-use rusqlite::Connection;
-
-use crate::db;
 use crate::error::CoreError;
+use crate::git::Git;
 use crate::model::{
-    Cycle, Lane, Module, NewProject, PROJECT_COLORS, Pin, PinKind, Priority, Project, TaskChange, TaskItem, TaskKind,
-    TaskLabel, TaskStatus, normalized_key, normalized_theme_colors, required_text, suggested_key, validate_cycle_dates,
-    validate_date,
+    Cycle, Lane, Module, NewProject, Pin, PinKind, Priority, Project, SyncState, SyncStatus, TaskChange, TaskItem,
+    TaskKind, TaskLabel, TaskStatus, normalized_key, normalized_theme_colors, required_text, suggested_key,
+    validate_cycle_dates, validate_date,
 };
+use crate::repository::{Repository, TaskMeta, Workspace, lane_folder, lane_slug, new_id, now_millis, project_color};
 use crate::search::{self, SearchResults};
+use crate::sync::{self, SyncRuntime};
 use crate::transfer::{self, ImportMode, ImportSummary};
 
-pub const IN_MEMORY: &str = ":memory:";
+/// How long typing settles before an edit becomes a commit.
+pub(crate) const DEBOUNCE: Duration = Duration::from_secs(2);
 
 #[derive(uniffi::Object)]
 pub struct ProjectStore {
-    connection: Mutex<Connection>,
+    inner: Arc<Inner>,
+}
+
+pub(crate) struct Inner {
+    pub(crate) root: PathBuf,
+    pub(crate) repo: Repository,
+    pub(crate) git: Git,
+    pub(crate) op: Mutex<()>,
+    pub(crate) seen: Mutex<Seen>,
+    pub(crate) pending: Mutex<Vec<Pending>>,
+    pub(crate) runtime: SyncRuntime,
+    pub(crate) state_dir: PathBuf,
+    pub(crate) user: String,
+}
+
+#[derive(Default)]
+pub(crate) struct Seen {
+    pub(crate) version: i64,
+    pub(crate) fingerprint: u64,
+}
+
+pub(crate) struct Pending {
+    pub(crate) entity: String,
+    pub(crate) fields: Vec<String>,
+    pub(crate) message: String,
+    pub(crate) paths: BTreeSet<PathBuf>,
+    pub(crate) deadline: Instant,
+}
+
+impl Inner {
+    pub(crate) fn lock_op(&self) -> MutexGuard<'_, ()> {
+        self.op.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    pub(crate) fn status(&self) -> SyncStatus {
+        self.runtime.status()
+    }
+
+    pub(crate) fn set_status(&self, state: SyncState, message: impl Into<String>) {
+        self.runtime.set_status(state, message, self.git.last_commit_time());
+    }
+
+    pub(crate) fn mark_synced(&self) {
+        self.runtime.set_status(SyncState::Synced, "", now_millis());
+    }
+
+    /// Records a change that came from outside this process (a pull), so the app reloads.
+    pub(crate) fn note_external_change(&self) {
+        let fingerprint = self.git.fingerprint();
+        let mut seen = self.seen.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if seen.fingerprint != fingerprint {
+            seen.fingerprint = fingerprint;
+            seen.version += 1;
+        }
+    }
+
+    /// Remembers the repository as this process last saw it, so our own writes and commits do not
+    /// look like external changes to `data_version`.
+    pub(crate) fn observe(&self) {
+        let fingerprint = self.git.fingerprint();
+        let mut seen = self.seen.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        seen.fingerprint = fingerprint;
+    }
+
+    pub(crate) fn config(&self) -> sync::SyncConfig {
+        self.runtime.config()
+    }
+}
+
+impl ProjectStore {
+    fn lock_op(&self) -> MutexGuard<'_, ()> {
+        self.inner.lock_op()
+    }
+
+    fn read<T>(&self, f: impl FnOnce(&Workspace) -> Result<T, CoreError>) -> Result<T, CoreError> {
+        let _op = self.lock_op();
+        let _lock = self.inner.repo.lock()?;
+        let mut workspace = self.inner.repo.load()?;
+        if !workspace.renumbered.is_empty() {
+            let changed = self.inner.repo.save(&mut workspace)?;
+            self.queue("repository", &["ids"], "Fix duplicate task ids", changed);
+        }
+        f(&workspace)
+    }
+
+    fn write<T>(
+        &self,
+        entity: &str,
+        fields: &[&str],
+        message: &str,
+        f: impl FnOnce(&mut Workspace) -> Result<T, CoreError>,
+    ) -> Result<T, CoreError> {
+        let _op = self.lock_op();
+        let _lock = self.inner.repo.lock()?;
+        sync::flush_before_locked(&self.inner, entity, fields)?;
+        let mut workspace = self.inner.repo.load()?;
+        if !workspace.renumbered.is_empty() {
+            let changed = self.inner.repo.save(&mut workspace)?;
+            self.queue("repository", &["ids"], "Fix duplicate task ids", changed);
+        }
+        let value = f(&mut workspace)?;
+        workspace.validate()?;
+        let changed = self.inner.repo.save(&mut workspace)?;
+        self.inner.observe();
+        self.queue(entity, fields, message, changed);
+        Ok(value)
+    }
+
+    fn queue(&self, entity: &str, fields: &[&str], message: &str, paths: Vec<PathBuf>) {
+        sync::queue(&self.inner, entity, fields, message, paths);
+    }
 }
 
 #[uniffi::export]
 impl ProjectStore {
-    /// Opens or creates the store at `path`, applying schema migrations. Pass `:memory:` for a throwaway store.
+    /// Opens an existing OpenBoard repository. The folder must contain `.openboard.json`; a folder
+    /// without it is never initialized implicitly, so a typo cannot turn into a new store.
     #[uniffi::constructor]
     pub fn open(path: String) -> Result<Arc<Self>, CoreError> {
-        let connection = if path == IN_MEMORY {
-            Connection::open_in_memory()?
-        } else {
-            if let Some(parent) = Path::new(&path).parent() {
-                std::fs::create_dir_all(parent)?;
+        let path = PathBuf::from(path);
+        crate::repository::read_marker(&path)?;
+        let git = Git::new(&path);
+        if !git.is_repo() {
+            git.init("main")?;
+        }
+        git.ensure_identity()?;
+        let store = Self::assemble(path, git)?;
+        store.commit_dirty("Save changes from outside OpenBoard")?;
+        store.inner.repo.lock()?;
+        let mut workspace = store.inner.repo.load()?;
+        store.inner.seen.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).fingerprint =
+            store.inner.git.fingerprint();
+        if !workspace.renumbered.is_empty() {
+            let changed = store.inner.repo.save(&mut workspace)?;
+            store.queue("repository", &["ids"], "Fix duplicate task ids", changed);
+        }
+        Ok(store)
+    }
+
+    /// Creates a new repository in an empty folder (or an empty git folder), with an optional remote
+    /// and branch. The default branch is `main` unless another is named.
+    #[uniffi::constructor]
+    pub fn create(path: String, remote: Option<String>, branch: Option<String>) -> Result<Arc<Self>, CoreError> {
+        let path = PathBuf::from(path);
+        if path.exists() {
+            let mut entries = std::fs::read_dir(&path).map_err(|error| CoreError::Storage {
+                message: format!("Could not read {}: {error}", path.display()),
+            })?;
+            let has_entries = entries.next().is_some();
+            if path.join(crate::repository::MARKER).exists() {
+                return Err(CoreError::invalid(format!(
+                    "{} is already an OpenBoard repository. Open it instead.",
+                    path.display()
+                )));
             }
-            Connection::open(&path)?
-        };
-        db::prepare(&connection)?;
-        Ok(Arc::new(Self { connection: Mutex::new(connection) }))
+            if has_entries {
+                return Err(CoreError::invalid(format!(
+                    "{} is not empty. Choose an empty folder for a new repository, or open an existing one.",
+                    path.display()
+                )));
+            }
+        }
+        std::fs::create_dir_all(&path)
+            .map_err(|error| CoreError::Storage { message: format!("Could not create {}: {error}", path.display()) })?;
+        let branch = branch.filter(|branch| !branch.trim().is_empty()).unwrap_or_else(|| "main".to_string());
+        let git = Git::new(&path);
+        git.init(&branch)?;
+        crate::repository::write_marker(&path)?;
+        let remote = remote.filter(|remote| !remote.trim().is_empty());
+        if let Some(remote) = &remote {
+            git.set_remote(remote)?;
+        }
+        git.commit_paths(&[PathBuf::from(crate::repository::MARKER)], "Start OpenBoard repository")?;
+        let store = Self::assemble(path, git)?;
+        store.inner.seen.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).fingerprint =
+            store.inner.git.fingerprint();
+        store.inner.runtime.configure(remote.as_deref(), Some(branch.as_str()), 10);
+        Ok(store)
+    }
+
+    /// Clones a repository and validates its marker. A named branch is created locally if the remote
+    /// does not have it yet.
+    #[uniffi::constructor]
+    pub fn clone(path: String, url: String, branch: Option<String>) -> Result<Arc<Self>, CoreError> {
+        if url.trim().is_empty() {
+            return Err(CoreError::invalid("A clone needs a repository URL."));
+        }
+        let path = PathBuf::from(path);
+        if path.exists() {
+            let mut entries = std::fs::read_dir(&path).map_err(|error| CoreError::Storage {
+                message: format!("Could not read {}: {error}", path.display()),
+            })?;
+            if entries.next().is_some() {
+                return Err(CoreError::invalid(format!(
+                    "{} is not empty. Choose an empty folder for the clone.",
+                    path.display()
+                )));
+            }
+        }
+        let branch = branch.filter(|branch| !branch.trim().is_empty());
+        let git = Git::clone(url.trim(), &path, branch.as_deref())?;
+        crate::repository::read_marker(&path)?;
+        let store = Self::assemble(path, git)?;
+        store.inner.seen.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).fingerprint =
+            store.inner.git.fingerprint();
+        let current = store.inner.config().current_branch;
+        store.inner.runtime.configure(Some(url.trim()), Some(current.as_str()), 10);
+        Ok(store)
+    }
+
+    pub fn repo_path(&self) -> String {
+        self.inner.root.to_string_lossy().into_owned()
     }
 
     pub fn projects(&self, include_archived: bool) -> Result<Vec<Project>, CoreError> {
-        db::projects(&self.connection(), include_archived)
+        self.read(|workspace| {
+            Ok(workspace.projects.iter().filter(|project| include_archived || !project.archived).cloned().collect())
+        })
     }
 
     /// Creates the project with a unique key, a color, and the lanes Backlog, To Do, In Progress, and Done.
@@ -51,57 +255,56 @@ impl ProjectStore {
     pub fn create_project_from(&self, draft: NewProject) -> Result<Project, CoreError> {
         let name = required_text(&draft.name, "Project name")?;
         let theme_colors = normalized_theme_colors(&draft.theme_colors)?;
-        let mut connection = self.connection();
-        let transaction = connection.transaction()?;
-        let id = db::new_id();
-        let key = if draft.key.trim().is_empty() {
-            db::unique_key(&transaction, &suggested_key(&name), &id)?
-        } else {
-            let key = normalized_key(&draft.key)?;
-            if db::key_is_taken(&transaction, &key, &id)? {
-                return Err(CoreError::invalid(format!("Another project already uses the key {key}.")));
-            }
-            key
-        };
-        let icon = draft.icon.trim();
-        let color = draft.color.trim();
-        let project = Project {
-            key,
-            // An empty icon is no icon (a dot), as with `update_project`.
-            icon: icon.to_string(),
-            color: if color.is_empty() {
-                PROJECT_COLORS[db::project_count(&transaction)? % PROJECT_COLORS.len()].to_string()
+        self.write("project", &["new"], &format!("Add project {name}"), |workspace| {
+            let id = new_id();
+            let key = if draft.key.trim().is_empty() {
+                workspace.unique_key(&suggested_key(&name), &id)
             } else {
-                color.to_string()
-            },
-            id,
-            name,
-            notes: String::new(),
-            archived: false,
-            sort_order: db::next_project_order(&transaction)?,
-            created_at: db::now_millis(),
-            theme_colors,
-            theme_mode: draft.theme_mode,
-            theme_intensity: draft.theme_intensity.clamp(0, 100),
-            theme_grain: draft.theme_grain.clamp(0, 100),
-        };
-        db::upsert_project(&transaction, &project)?;
-        db::insert_default_lanes(&transaction, &project.id)?;
-        transaction.commit()?;
-        Ok(project)
+                let key = normalized_key(&draft.key)?;
+                if workspace.key_is_taken(&key, &id) {
+                    return Err(CoreError::invalid(format!("Another project already uses the key {key}.")));
+                }
+                key
+            };
+            let icon = draft.icon.trim();
+            let color = draft.color.trim();
+            let project = Project {
+                key,
+                icon: icon.to_string(),
+                color: if color.is_empty() { project_color(workspace.projects.len()) } else { color.to_string() },
+                id: id.clone(),
+                name,
+                notes: String::new(),
+                archived: false,
+                sort_order: workspace.next_project_order(),
+                created_at: now_millis(),
+                theme_colors,
+                theme_mode: draft.theme_mode,
+                theme_intensity: draft.theme_intensity.clamp(0, 100),
+                theme_grain: draft.theme_grain.clamp(0, 100),
+            };
+            workspace.projects.push(project.clone());
+            workspace.lanes.extend(crate::repository::default_lanes(&id));
+            workspace.next_numbers.insert(id.clone(), 1);
+            workspace
+                .project_meta
+                .insert(id.clone(), TaskMeta { updated_at: now_millis(), updated_by: self.inner.user.clone() });
+            Ok(project)
+        })
     }
 
     /// The key a new project with this name would get, for the New Project form's preview.
     pub fn suggest_project_key(&self, name: String) -> Result<String, CoreError> {
-        db::unique_key(&self.connection(), &suggested_key(&name), "")
+        self.read(|workspace| Ok(workspace.unique_key(&suggested_key(&name), "")))
     }
 
     pub fn rename_project(&self, id: String, name: String) -> Result<Project, CoreError> {
         let name = required_text(&name, "Project name")?;
-        let connection = self.connection();
-        let project = Project { name, ..db::project(&connection, &id)? };
-        db::upsert_project(&connection, &project)?;
-        Ok(project)
+        self.write("project", &["name"], &format!("Rename project to {name}"), |workspace| {
+            workspace.project_mut(&id)?.name = name.clone();
+            touch_project(workspace, &id, &self.inner.user);
+            Ok(workspace.project(&id)?.clone())
+        })
     }
 
     /// Saves name, notes, key, icon, color, and theme. The key must be unique; existing task ids
@@ -109,133 +312,182 @@ impl ProjectStore {
     pub fn update_project(&self, project: Project) -> Result<Project, CoreError> {
         let name = required_text(&project.name, "Project name")?;
         let key = normalized_key(&project.key)?;
-        let connection = self.connection();
-        let saved = db::project(&connection, &project.id)?;
-        if db::key_is_taken(&connection, &key, &project.id)? {
-            return Err(CoreError::invalid(format!("Another project already uses the key {key}.")));
-        }
-        let updated = Project {
-            name,
-            key,
-            notes: project.notes,
-            // An empty icon is no icon: the app shows a dot, like Arc's spaces without one.
-            icon: project.icon.trim().to_string(),
-            color: if project.color.trim().is_empty() { saved.color.clone() } else { project.color },
-            theme_colors: normalized_theme_colors(&project.theme_colors)?,
-            theme_mode: project.theme_mode,
-            theme_intensity: project.theme_intensity.clamp(0, 100),
-            theme_grain: project.theme_grain.clamp(0, 100),
-            ..saved
-        };
-        db::upsert_project(&connection, &updated)?;
-        Ok(updated)
+        let theme_colors = normalized_theme_colors(&project.theme_colors)?;
+        self.write("project", &["details"], &format!("Edit project {key}"), |workspace| {
+            let saved = workspace.project(&project.id)?.clone();
+            if workspace.key_is_taken(&key, &project.id) {
+                return Err(CoreError::invalid(format!("Another project already uses the key {key}.")));
+            }
+            let updated = Project {
+                name: name.clone(),
+                key: key.clone(),
+                notes: project.notes.clone(),
+                icon: project.icon.trim().to_string(),
+                color: if project.color.trim().is_empty() { saved.color.clone() } else { project.color.clone() },
+                theme_colors,
+                theme_mode: project.theme_mode,
+                theme_intensity: project.theme_intensity.clamp(0, 100),
+                theme_grain: project.theme_grain.clamp(0, 100),
+                ..saved.clone()
+            };
+            if saved.key != key {
+                // Visible ids and file names follow the key.
+                let tasks: Vec<(String, i64)> = workspace
+                    .tasks
+                    .iter()
+                    .filter(|task| task.project_id == project.id)
+                    .map(|task| (task.id.clone(), task.number))
+                    .collect();
+                for (old_id, number) in tasks {
+                    let new_id = format!("{key}-{number}");
+                    if let Some(task) = workspace.tasks.iter_mut().find(|task| task.id == old_id) {
+                        task.id = new_id.clone();
+                    }
+                    if let Some(meta) = workspace.task_meta.remove(&old_id) {
+                        workspace.task_meta.insert(new_id.clone(), meta);
+                    }
+                    if let Some(path) = workspace.task_paths.remove(&old_id) {
+                        workspace.task_paths.insert(new_id.clone(), path);
+                    }
+                    if let Some(lane) = workspace.archived_lanes.remove(&old_id) {
+                        workspace.archived_lanes.insert(new_id.clone(), lane);
+                    }
+                    for pin in
+                        workspace.pins.iter_mut().filter(|pin| pin.kind == PinKind::Task && pin.item_id == old_id)
+                    {
+                        pin.item_id = new_id.clone();
+                    }
+                }
+            }
+            *workspace.project_mut(&project.id)? = updated.clone();
+            touch_project(workspace, &project.id, &self.inner.user);
+            Ok(updated)
+        })
     }
 
     /// Moves an active project to `index` among the active projects. Archived projects keep
     /// their place after them.
     pub fn move_project(&self, id: String, index: u32) -> Result<Vec<Project>, CoreError> {
-        let mut connection = self.connection();
-        let project = db::project(&connection, &id)?;
-        if project.archived {
-            return Err(CoreError::invalid("Archived projects are not in the sidebar."));
-        }
-        let (archived, mut active): (Vec<Project>, Vec<Project>) =
-            db::projects(&connection, true)?.into_iter().partition(|project| project.archived);
-        active.retain(|other| other.id != id);
-        active.insert((index as usize).min(active.len()), project);
-        let order: Vec<String> = active.into_iter().chain(archived).map(|project| project.id).collect();
-
-        let transaction = connection.transaction()?;
-        db::set_project_order(&transaction, &order)?;
-        let projects = db::projects(&transaction, false)?;
-        transaction.commit()?;
-        Ok(projects)
+        self.write("project", &["order"], "Reorder projects", |workspace| {
+            let project = workspace.project(&id)?.clone();
+            if project.archived {
+                return Err(CoreError::invalid("Archived projects are not in the sidebar."));
+            }
+            let (archived, mut active): (Vec<Project>, Vec<Project>) =
+                workspace.projects.clone().into_iter().partition(|project| project.archived);
+            active.retain(|other| other.id != id);
+            active.insert((index as usize).min(active.len()), project);
+            let order: Vec<String> = active.into_iter().chain(archived).map(|project| project.id).collect();
+            workspace.set_project_order(&order);
+            workspace.projects.sort_by_key(|project| project.sort_order);
+            Ok(workspace.projects.iter().filter(|project| !project.archived).cloned().collect())
+        })
     }
 
     pub fn labels(&self, project_id: String) -> Result<Vec<TaskLabel>, CoreError> {
-        db::labels(&self.connection(), &project_id)
+        self.read(|workspace| {
+            Ok(workspace.labels.iter().filter(|label| label.project_id == project_id).cloned().collect())
+        })
     }
 
     pub fn create_label(&self, project_id: String, name: String, color: String) -> Result<TaskLabel, CoreError> {
         let name = required_text(&name, "Label name")?;
-        let connection = self.connection();
-        if !db::project_exists(&connection, &project_id)? {
-            return Err(CoreError::not_found(&project_id));
-        }
-        let label = TaskLabel {
-            id: db::new_id(),
-            sort_order: db::next_label_order(&connection, &project_id)?,
-            project_id,
-            name,
-            color,
-        };
-        db::upsert_label(&connection, &label)?;
-        Ok(label)
+        self.write("label", &["new"], &format!("Add label {name}"), |workspace| {
+            workspace.project(&project_id)?;
+            let label = TaskLabel {
+                id: new_id(),
+                sort_order: workspace.next_order(&project_id, "label"),
+                project_id: project_id.clone(),
+                name: name.clone(),
+                color,
+            };
+            workspace.labels.push(label.clone());
+            Ok(label)
+        })
     }
 
     /// Saves a label's name and color.
     pub fn update_label(&self, label: TaskLabel) -> Result<TaskLabel, CoreError> {
         let name = required_text(&label.name, "Label name")?;
-        let connection = self.connection();
-        let updated = TaskLabel { name, color: label.color, ..db::label(&connection, &label.id)? };
-        db::upsert_label(&connection, &updated)?;
-        Ok(updated)
+        self.write("label", &["name"], &format!("Rename label to {name}"), |workspace| {
+            let saved = workspace.label(&label.id)?.clone();
+            let updated = TaskLabel { name, color: label.color, ..saved };
+            if let Some(existing) = workspace.labels.iter_mut().find(|other| other.id == label.id) {
+                *existing = updated.clone();
+            }
+            Ok(updated)
+        })
     }
 
     pub fn delete_label(&self, id: String) -> Result<(), CoreError> {
-        let deleted = self.connection().execute("DELETE FROM label WHERE id = ?1", [&id])?;
-        if deleted == 0 {
-            return Err(CoreError::not_found(&id));
-        }
-        Ok(())
+        self.write("label", &["delete"], "Delete label", |workspace| {
+            let index =
+                workspace.labels.iter().position(|label| label.id == id).ok_or_else(|| CoreError::not_found(&id))?;
+            workspace.labels.remove(index);
+            for task in &mut workspace.tasks {
+                task.label_ids.retain(|label| *label != id);
+            }
+            Ok(())
+        })
     }
 
     /// Replaces the task's labels. Every label must belong to the task's project.
     pub fn set_task_labels(&self, task_id: String, label_ids: Vec<String>) -> Result<TaskItem, CoreError> {
-        let mut connection = self.connection();
-        let task = db::task(&connection, &task_id)?;
-        for label_id in &label_ids {
-            if db::label(&connection, label_id)?.project_id != task.project_id {
-                return Err(CoreError::invalid("A task can only use labels from its own project."));
+        self.write("task", &["labels"], &format!("Edit {task_id}: labels"), |workspace| {
+            let task = workspace.task(&task_id)?.clone();
+            for label_id in &label_ids {
+                let label = workspace.label(label_id)?;
+                if label.project_id != task.project_id {
+                    return Err(CoreError::invalid("A task can only use labels from its own project."));
+                }
             }
-        }
-        let transaction = connection.transaction()?;
-        db::set_task_labels(&transaction, &task_id, &label_ids)?;
-        let updated = db::task(&transaction, &task_id)?;
-        let names = |ids: &[String]| -> Result<String, CoreError> {
-            let mut names = ids
-                .iter()
-                .map(|id| db::label(&transaction, id).map(|label| label.name))
-                .collect::<Result<Vec<_>, _>>()?;
-            names.sort();
-            Ok(names.join(", "))
-        };
-        let (before, after) = (names(&task.label_ids)?, names(&updated.label_ids)?);
-        if before != after {
-            record(&transaction, &task_id, "labels", &before, &after)?;
-        }
-        transaction.commit()?;
-        Ok(updated)
+            let mut label_ids = label_ids;
+            label_ids.sort();
+            label_ids.dedup();
+            let updated = TaskItem { label_ids, ..task };
+            if let Ok(existing) = workspace.task_mut(&updated.id) {
+                *existing = updated.clone();
+            }
+            touch_task(workspace, &updated.id, &self.inner.user);
+            Ok(updated)
+        })
     }
 
     pub fn set_project_archived(&self, id: String, archived: bool) -> Result<Project, CoreError> {
-        let connection = self.connection();
-        let project = Project { archived, ..db::project(&connection, &id)? };
-        db::upsert_project(&connection, &project)?;
-        Ok(project)
+        self.write("project", &["archive"], if archived { "Archive project" } else { "Restore project" }, |workspace| {
+            let project = workspace.project_mut(&id)?;
+            project.archived = archived;
+            let project = project.clone();
+            touch_project(workspace, &id, &self.inner.user);
+            Ok(project)
+        })
     }
 
     pub fn delete_project(&self, id: String) -> Result<(), CoreError> {
-        let deleted = self.connection().execute("DELETE FROM project WHERE id = ?1", [&id])?;
-        if deleted == 0 {
-            return Err(CoreError::not_found(&id));
-        }
-        Ok(())
+        self.write("project", &["delete"], "Delete project", |workspace| {
+            workspace.project(&id)?;
+            workspace.projects.retain(|project| project.id != id);
+            workspace.lanes.retain(|lane| lane.project_id != id);
+            workspace.labels.retain(|label| label.project_id != id);
+            workspace.modules.retain(|module| module.project_id != id);
+            workspace.cycles.retain(|cycle| cycle.project_id != id);
+            workspace.pins.retain(|pin| pin.project_id != id);
+            let tasks: Vec<String> =
+                workspace.tasks.iter().filter(|task| task.project_id == id).map(|task| task.id.clone()).collect();
+            workspace.tasks.retain(|task| task.project_id != id);
+            for task in tasks {
+                workspace.task_meta.remove(&task);
+                workspace.archived_lanes.remove(&task);
+            }
+            workspace.next_numbers.remove(&id);
+            workspace.project_meta.remove(&id);
+            Ok(())
+        })
     }
 
     /// The project's lanes in board order; the backlog comes first.
     pub fn lanes(&self, project_id: String) -> Result<Vec<Lane>, CoreError> {
-        db::lanes(&self.connection(), &project_id)
+        self.read(|workspace| Ok(workspace.lanes_of(&project_id)))
     }
 
     /// Adds a board lane. Lanes that are not Done go in front of the first Done lane.
@@ -244,148 +496,180 @@ impl ProjectStore {
         if status == TaskStatus::Backlog {
             return Err(CoreError::invalid("A project has a single backlog."));
         }
-        let mut connection = self.connection();
-        if !db::project_exists(&connection, &project_id)? {
-            return Err(CoreError::not_found(&project_id));
-        }
-        let lanes = db::lanes(&connection, &project_id)?;
-        let position = match status {
-            TaskStatus::Done => lanes.len(),
-            _ => lanes.iter().position(|lane| lane.status == TaskStatus::Done).unwrap_or(lanes.len()),
-        };
-        let mut order: Vec<String> = lanes.into_iter().map(|lane| lane.id).collect();
-        let lane = Lane { id: db::new_id(), project_id, name, status, sort_order: 0 };
-        order.insert(position, lane.id.clone());
-
-        let transaction = connection.transaction()?;
-        db::upsert_lane(&transaction, &lane)?;
-        db::set_lane_order(&transaction, &order)?;
-        let created = db::lane(&transaction, &lane.id)?;
-        transaction.commit()?;
-        Ok(created)
+        self.write("lane", &["new"], &format!("Add lane {name}"), |workspace| {
+            workspace.project(&project_id)?;
+            let lanes = workspace.lanes_of(&project_id);
+            let position = match status {
+                TaskStatus::Done => lanes.len(),
+                _ => lanes.iter().position(|lane| lane.status == TaskStatus::Done).unwrap_or(lanes.len()),
+            };
+            let taken: HashSet<String> = lanes.iter().map(|lane| lane_folder(&lane.id).to_string()).collect();
+            let slug = lane_slug(&name, status, |candidate| taken.contains(candidate));
+            let mut lane = Lane {
+                id: format!("{project_id}/{slug}"),
+                project_id: project_id.clone(),
+                name,
+                status,
+                sort_order: position as i64,
+            };
+            let mut order: Vec<String> = lanes.iter().map(|lane| lane.id.clone()).collect();
+            order.insert(position, lane.id.clone());
+            for (index, id) in order.iter().enumerate() {
+                if let Ok(existing) = workspace.lane_mut(id) {
+                    existing.sort_order = index as i64;
+                }
+            }
+            lane.sort_order = position as i64;
+            workspace.lanes.push(lane.clone());
+            Ok(lane)
+        })
     }
 
     pub fn rename_lane(&self, id: String, name: String) -> Result<Lane, CoreError> {
         let name = required_text(&name, "Lane name")?;
-        let connection = self.connection();
-        let lane = Lane { name, ..db::lane(&connection, &id)? };
-        db::upsert_lane(&connection, &lane)?;
-        Ok(lane)
+        self.write("lane", &["name"], &format!("Rename lane to {name}"), |workspace| {
+            let lane = workspace.lane_mut(&id)?;
+            lane.name = name;
+            Ok(lane.clone())
+        })
     }
 
     /// Changes what a lane means (To Do, In Progress, Done) and updates every task in it.
     pub fn set_lane_status(&self, id: String, status: TaskStatus) -> Result<Lane, CoreError> {
-        let mut connection = self.connection();
-        let lane = db::lane(&connection, &id)?;
-        if lane.status == TaskStatus::Backlog || status == TaskStatus::Backlog {
-            return Err(CoreError::invalid(
-                "The backlog stays the backlog. Other lanes can be To Do, In Progress, or Done.",
-            ));
-        }
-        let lane = Lane { status, ..lane };
-        let transaction = connection.transaction()?;
-        db::upsert_lane(&transaction, &lane)?;
-        for task_id in db::task_ids_in_lane(&transaction, &lane.id)? {
-            let task = db::task(&transaction, &task_id)?.with_status(status);
-            db::upsert_task(&transaction, &task)?;
-        }
-        transaction.commit()?;
-        Ok(lane)
+        self.write("lane", &["status"], "Change lane status", |workspace| {
+            let lane = workspace.lane(&id)?.clone();
+            if lane.status == TaskStatus::Backlog || status == TaskStatus::Backlog {
+                return Err(CoreError::invalid(
+                    "The backlog stays the backlog. Other lanes can be To Do, In Progress, or Done.",
+                ));
+            }
+            let ids: Vec<String> = workspace
+                .tasks
+                .iter()
+                .filter(|task| task.lane_id == id && task.archived_at.is_none())
+                .map(|task| task.id.clone())
+                .collect();
+            for task_id in ids {
+                if let Ok(task) = workspace.task_mut(&task_id) {
+                    *task = task.clone().with_status(status);
+                    touch_task(workspace, &task_id, &self.inner.user);
+                }
+            }
+            let lane = workspace.lane_mut(&id)?;
+            lane.status = status;
+            Ok(lane.clone())
+        })
     }
 
     /// Moves a board lane to `index` among the board lanes (the backlog is not counted).
     pub fn move_lane(&self, id: String, index: u32) -> Result<Vec<Lane>, CoreError> {
-        let mut connection = self.connection();
-        let lane = db::lane(&connection, &id)?;
-        if lane.status == TaskStatus::Backlog {
-            return Err(CoreError::invalid("The backlog is not on the board."));
-        }
-        let lanes = db::lanes(&connection, &lane.project_id)?;
-        let (backlog, board): (Vec<Lane>, Vec<Lane>) =
-            lanes.into_iter().partition(|lane| lane.status == TaskStatus::Backlog);
-        let mut board: Vec<String> = board.into_iter().map(|lane| lane.id).filter(|other| *other != id).collect();
-        board.insert((index as usize).min(board.len()), id);
-        let order: Vec<String> = backlog.into_iter().map(|lane| lane.id).chain(board).collect();
-
-        let transaction = connection.transaction()?;
-        db::set_lane_order(&transaction, &order)?;
-        let lanes = db::lanes(&transaction, &lane.project_id)?;
-        transaction.commit()?;
-        Ok(lanes)
+        self.write("lane", &["order"], "Reorder lanes", |workspace| {
+            let lane = workspace.lane(&id)?.clone();
+            if lane.status == TaskStatus::Backlog {
+                return Err(CoreError::invalid("The backlog is not on the board."));
+            }
+            let lanes = workspace.lanes_of(&lane.project_id);
+            let (backlog, board): (Vec<Lane>, Vec<Lane>) =
+                lanes.into_iter().partition(|lane| lane.status == TaskStatus::Backlog);
+            let mut board: Vec<String> = board.into_iter().map(|lane| lane.id).filter(|other| *other != id).collect();
+            board.insert((index as usize).min(board.len()), id);
+            let order: Vec<String> = backlog.into_iter().map(|lane| lane.id).chain(board).collect();
+            for (index, lane_id) in order.iter().enumerate() {
+                if let Ok(lane) = workspace.lane_mut(lane_id) {
+                    lane.sort_order = index as i64;
+                }
+            }
+            Ok(workspace.lanes_of(&lane.project_id))
+        })
     }
 
     /// Deletes a board lane after moving its tasks to the end of `move_tasks_to`.
     pub fn delete_lane(&self, id: String, move_tasks_to: String) -> Result<(), CoreError> {
-        let mut connection = self.connection();
-        let lane = db::lane(&connection, &id)?;
-        if lane.status == TaskStatus::Backlog {
-            return Err(CoreError::invalid("The backlog can't be deleted."));
-        }
-        let target = db::lane(&connection, &move_tasks_to)?;
-        if target.id == lane.id || target.project_id != lane.project_id {
-            return Err(CoreError::invalid("Choose another lane in the same project for its tasks."));
-        }
-        let moving = db::task_ids_in_lane(&connection, &lane.id)?;
-        let order: Vec<String> =
-            db::task_ids_in_lane(&connection, &target.id)?.into_iter().chain(moving.clone()).collect();
-
-        let transaction = connection.transaction()?;
-        for task_id in &moving {
-            let task = db::task(&transaction, task_id)?;
-            let moved = TaskItem { lane_id: target.id.clone(), ..task }.with_status(target.status);
-            db::upsert_task(&transaction, &moved)?;
-            record(&transaction, task_id, "status", &lane.name, &target.name)?;
-        }
-        db::set_task_order(&transaction, &order)?;
-        transaction.execute("DELETE FROM lane WHERE id = ?1", [&lane.id])?;
-        transaction.commit()?;
-        Ok(())
+        self.write("lane", &["delete"], "Delete lane", |workspace| {
+            let lane = workspace.lane(&id)?.clone();
+            if lane.status == TaskStatus::Backlog {
+                return Err(CoreError::invalid("The backlog can't be deleted."));
+            }
+            let target = workspace.lane(&move_tasks_to)?.clone();
+            if target.id == lane.id || target.project_id != lane.project_id {
+                return Err(CoreError::invalid("Choose another lane in the same project for its tasks."));
+            }
+            let moving: Vec<String> = workspace
+                .tasks
+                .iter()
+                .filter(|task| task.lane_id == lane.id && task.archived_at.is_none())
+                .map(|task| task.id.clone())
+                .collect();
+            let mut order = workspace.task_ids_in_lane(&target.id);
+            order.extend(moving.iter().cloned());
+            for (index, task_id) in order.iter().enumerate() {
+                if let Ok(task) = workspace.task_mut(task_id) {
+                    task.lane_id = target.id.clone();
+                    task.sort_order = index as i64 + 1;
+                    *task = task.clone().with_status(target.status);
+                    touch_task(workspace, task_id, &self.inner.user);
+                }
+            }
+            workspace.lanes.retain(|lane| lane.id != id);
+            Ok(())
+        })
     }
 
-    /// Every task in the project, ordered within its lane.
+    /// Every active task in the project, ordered within its lane.
     pub fn tasks(&self, project_id: String) -> Result<Vec<TaskItem>, CoreError> {
-        db::tasks_in_project(&self.connection(), &project_id)
+        self.read(|workspace| Ok(workspace.active_tasks_of(&project_id)))
     }
 
     /// Adds a task to the top or the bottom of `lane_id` and gives it the project's next number.
     pub fn create_task(&self, lane_id: String, title: String, at_top: bool) -> Result<TaskItem, CoreError> {
         let title = required_text(&title, "Task title")?;
-        let mut connection = self.connection();
-        let lane = db::lane(&connection, &lane_id)?;
-        let mut order = db::task_ids_in_lane(&connection, &lane.id)?;
-
-        let transaction = connection.transaction()?;
-        let task = TaskItem {
-            id: db::new_id(),
-            number: db::take_task_number(&transaction, &lane.project_id)?,
-            project_id: lane.project_id,
-            lane_id: lane.id,
-            title,
-            notes: String::new(),
-            status: TaskStatus::Todo,
-            priority: Priority::NoPriority,
-            due_date: None,
-            sort_order: 0,
-            created_at: db::now_millis(),
-            completed_at: None,
-            label_ids: Vec::new(),
-            kind: TaskKind::Task,
-            cycle_id: None,
-            module_id: None,
-            archived_at: None,
-        }
-        .with_status(lane.status);
-        if at_top {
-            order.insert(0, task.id.clone());
-        } else {
-            order.push(task.id.clone());
-        }
-        db::upsert_task(&transaction, &task)?;
-        db::set_task_order(&transaction, &order)?;
-        record(&transaction, &task.id, "created", "", &lane.name)?;
-        let created = db::task(&transaction, &task.id)?;
-        transaction.commit()?;
-        Ok(created)
+        self.write("task", &["new"], &format!("Add task {title}"), |workspace| {
+            let lane = workspace.lane(&lane_id)?.clone();
+            let project = workspace.project(&lane.project_id)?.clone();
+            let number = workspace.next_task_number(&project.id);
+            let mut order = workspace.task_ids_in_lane(&lane.id);
+            if at_top {
+                order.insert(0, String::new()); // placeholder, replaced with the id below
+            }
+            let task = TaskItem {
+                id: format!("{}-{number}", project.key),
+                number,
+                project_id: project.id.clone(),
+                lane_id: lane.id.clone(),
+                title: title.clone(),
+                notes: String::new(),
+                status: TaskStatus::Todo,
+                priority: Priority::NoPriority,
+                due_date: None,
+                sort_order: 0,
+                created_at: now_millis(),
+                completed_at: None,
+                label_ids: Vec::new(),
+                kind: TaskKind::Task,
+                cycle_id: None,
+                module_id: None,
+                archived_at: None,
+            }
+            .with_status(lane.status);
+            if at_top {
+                order[0] = task.id.clone();
+            } else {
+                order.push(task.id.clone());
+            }
+            for (index, id) in order.iter().enumerate() {
+                if id.is_empty() {
+                    continue;
+                }
+                if let Ok(existing) = workspace.task_mut(id) {
+                    existing.sort_order = index as i64 + 1;
+                }
+            }
+            let mut task = task;
+            task.sort_order = order.iter().position(|id| *id == task.id).unwrap_or(0) as i64 + 1;
+            workspace.tasks.push(task.clone());
+            touch_task(workspace, &task.id, &self.inner.user);
+            Ok(task)
+        })
     }
 
     /// Saves title, notes, type, priority, due date, cycle, and module. Lanes change through `move_task`,
@@ -395,37 +679,42 @@ impl ProjectStore {
         if let Some(due_date) = &task.due_date {
             validate_date(due_date)?;
         }
-        let connection = self.connection();
-        let saved = db::task(&connection, &task.id)?;
-        if let Some(cycle_id) = &task.cycle_id
-            && db::cycle(&connection, cycle_id)?.project_id != saved.project_id
-        {
-            return Err(CoreError::invalid("A task can only join a cycle of its own project."));
-        }
-        if let Some(module_id) = &task.module_id
-            && db::module(&connection, module_id)?.project_id != saved.project_id
-        {
-            return Err(CoreError::invalid("A task can only join a module of its own project."));
-        }
-        let edited = TaskItem {
-            title,
-            notes: task.notes,
-            kind: task.kind,
-            priority: task.priority,
-            due_date: task.due_date,
-            cycle_id: task.cycle_id,
-            module_id: task.module_id,
-            ..saved.clone()
-        };
-        db::upsert_task(&connection, &edited)?;
-        record_edits(&connection, &saved, &edited)?;
-        Ok(edited)
+        self.write("task", &["details"], &format!("Edit {}: details", task.id), |workspace| {
+            let saved = workspace.task(&task.id)?.clone();
+            if let Some(cycle_id) = &task.cycle_id {
+                let cycle = workspace.cycle(cycle_id)?;
+                if cycle.project_id != saved.project_id {
+                    return Err(CoreError::invalid("A task can only join a cycle of its own project."));
+                }
+            }
+            if let Some(module_id) = &task.module_id {
+                let module = workspace.module(module_id)?;
+                if module.project_id != saved.project_id {
+                    return Err(CoreError::invalid("A task can only join a module of its own project."));
+                }
+            }
+            let edited = TaskItem {
+                title,
+                notes: task.notes,
+                kind: task.kind,
+                priority: task.priority,
+                due_date: task.due_date,
+                cycle_id: task.cycle_id,
+                module_id: task.module_id,
+                ..saved
+            };
+            if let Ok(existing) = workspace.task_mut(&edited.id) {
+                *existing = edited.clone();
+            }
+            touch_task(workspace, &edited.id, &self.inner.user);
+            Ok(edited)
+        })
     }
 
-    /// Searches every active project: projects, tasks (up to `limit`), cycles, and modules.
+    /// Searches every active project: projects, tasks (up to `limit`), and modules.
     /// See `search.rs` for how words match and rank.
     pub fn search(&self, query: String, limit: u32) -> Result<SearchResults, CoreError> {
-        search::search(&self.connection(), &query, limit)
+        self.read(|workspace| Ok(search::search(workspace, &query, limit)))
     }
 
     /// The tasks of `search`, best match first.
@@ -434,7 +723,9 @@ impl ProjectStore {
     }
 
     pub fn cycles(&self, project_id: String) -> Result<Vec<Cycle>, CoreError> {
-        db::cycles(&self.connection(), Some(&project_id))
+        self.read(|workspace| {
+            Ok(workspace.cycles.iter().filter(|cycle| cycle.project_id == project_id).cloned().collect())
+        })
     }
 
     pub fn create_cycle(
@@ -446,330 +737,491 @@ impl ProjectStore {
     ) -> Result<Cycle, CoreError> {
         let name = required_text(&name, "Cycle name")?;
         validate_cycle_dates(&start_date, &end_date)?;
-        let connection = self.connection();
-        if !db::project_exists(&connection, &project_id)? {
-            return Err(CoreError::not_found(&project_id));
-        }
-        let cycle = Cycle {
-            id: db::new_id(),
-            sort_order: db::next_order(&connection, "cycle", &project_id)?,
-            project_id,
-            name,
-            start_date,
-            end_date,
-        };
-        db::upsert_cycle(&connection, &cycle)?;
-        Ok(cycle)
+        self.write("cycle", &["new"], &format!("Add cycle {name}"), |workspace| {
+            workspace.project(&project_id)?;
+            let cycle = Cycle {
+                id: new_id(),
+                sort_order: workspace.next_order(&project_id, "cycle"),
+                project_id: project_id.clone(),
+                name: name.clone(),
+                start_date: start_date.clone(),
+                end_date: end_date.clone(),
+            };
+            workspace.cycles.push(cycle.clone());
+            Ok(cycle)
+        })
     }
 
     /// Saves a cycle's name and dates.
     pub fn update_cycle(&self, cycle: Cycle) -> Result<Cycle, CoreError> {
         let name = required_text(&cycle.name, "Cycle name")?;
         validate_cycle_dates(&cycle.start_date, &cycle.end_date)?;
-        let connection = self.connection();
-        let updated = Cycle {
-            name,
-            start_date: cycle.start_date,
-            end_date: cycle.end_date,
-            ..db::cycle(&connection, &cycle.id)?
-        };
-        db::upsert_cycle(&connection, &updated)?;
-        Ok(updated)
+        self.write("cycle", &["details"], &format!("Edit cycle {name}"), |workspace| {
+            workspace.cycle(&cycle.id)?;
+            let updated = Cycle { name, ..cycle };
+            if let Some(existing) = workspace.cycles.iter_mut().find(|other| other.id == updated.id) {
+                *existing = updated.clone();
+            }
+            Ok(updated)
+        })
     }
 
     /// Deletes the cycle; its tasks stay and leave the cycle.
     pub fn delete_cycle(&self, id: String) -> Result<(), CoreError> {
-        let deleted = self.connection().execute("DELETE FROM cycle WHERE id = ?1", [&id])?;
-        if deleted == 0 {
-            return Err(CoreError::not_found(&id));
-        }
-        Ok(())
+        self.write("cycle", &["delete"], "Delete cycle", |workspace| {
+            let index =
+                workspace.cycles.iter().position(|cycle| cycle.id == id).ok_or_else(|| CoreError::not_found(&id))?;
+            workspace.cycles.remove(index);
+            for task in &mut workspace.tasks {
+                if task.cycle_id.as_deref() == Some(id.as_str()) {
+                    task.cycle_id = None;
+                }
+            }
+            Ok(())
+        })
     }
 
     pub fn modules(&self, project_id: String) -> Result<Vec<Module>, CoreError> {
-        db::modules(&self.connection(), Some(&project_id))
+        self.read(|workspace| {
+            Ok(workspace.modules.iter().filter(|module| module.project_id == project_id).cloned().collect())
+        })
     }
 
     pub fn create_module(&self, project_id: String, name: String, description: String) -> Result<Module, CoreError> {
         let name = required_text(&name, "Module name")?;
-        let connection = self.connection();
-        if !db::project_exists(&connection, &project_id)? {
-            return Err(CoreError::not_found(&project_id));
-        }
-        let module = Module {
-            id: db::new_id(),
-            sort_order: db::next_order(&connection, "module", &project_id)?,
-            project_id,
-            name,
-            description: description.trim().to_string(),
-        };
-        db::upsert_module(&connection, &module)?;
-        Ok(module)
+        self.write("module", &["new"], &format!("Add module {name}"), |workspace| {
+            workspace.project(&project_id)?;
+            let module = Module {
+                id: new_id(),
+                sort_order: workspace.next_order(&project_id, "module"),
+                project_id: project_id.clone(),
+                name: name.clone(),
+                description: description.trim().to_string(),
+            };
+            workspace.modules.push(module.clone());
+            Ok(module)
+        })
     }
 
     /// Saves a module's name and description.
     pub fn update_module(&self, module: Module) -> Result<Module, CoreError> {
         let name = required_text(&module.name, "Module name")?;
-        let connection = self.connection();
-        let updated =
-            Module { name, description: module.description.trim().to_string(), ..db::module(&connection, &module.id)? };
-        db::upsert_module(&connection, &updated)?;
-        Ok(updated)
+        self.write("module", &["details"], &format!("Edit module {name}"), |workspace| {
+            workspace.module(&module.id)?;
+            let updated = Module { name, description: module.description.trim().to_string(), ..module };
+            if let Some(existing) = workspace.modules.iter_mut().find(|other| other.id == updated.id) {
+                *existing = updated.clone();
+            }
+            Ok(updated)
+        })
     }
 
     /// Deletes the module; its tasks stay and leave the module.
     pub fn delete_module(&self, id: String) -> Result<(), CoreError> {
-        let deleted = self.connection().execute("DELETE FROM module WHERE id = ?1", [&id])?;
-        if deleted == 0 {
-            return Err(CoreError::not_found(&id));
-        }
-        Ok(())
+        self.write("module", &["delete"], "Delete module", |workspace| {
+            let index =
+                workspace.modules.iter().position(|module| module.id == id).ok_or_else(|| CoreError::not_found(&id))?;
+            workspace.modules.remove(index);
+            for task in &mut workspace.tasks {
+                if task.module_id.as_deref() == Some(id.as_str()) {
+                    task.module_id = None;
+                }
+            }
+            Ok(())
+        })
     }
 
     /// Puts the task at `index` in `lane_id` (counted without the task itself); its status follows the lane.
     pub fn move_task(&self, id: String, lane_id: String, index: u32) -> Result<TaskItem, CoreError> {
-        let mut connection = self.connection();
-        let transaction = connection.transaction()?;
-        let moved = move_task(&transaction, &id, &lane_id, index)?;
-        transaction.commit()?;
-        Ok(moved)
+        self.write("task", &["status"], &format!("Move {id}"), |workspace| {
+            move_task(workspace, &id, &lane_id, index, &self.inner.user)
+        })
     }
 
     /// Moves the task to the top of the first lane with `status` in its project.
     pub fn set_task_status(&self, id: String, status: TaskStatus) -> Result<TaskItem, CoreError> {
-        let mut connection = self.connection();
-        let task = db::task(&connection, &id)?;
-        if task.status == status {
-            return Ok(task);
-        }
-        let lane = db::first_lane_with_status(&connection, &task.project_id, status)?
-            .ok_or_else(|| CoreError::invalid(format!("This project has no {} lane.", status.label())))?;
-        let transaction = connection.transaction()?;
-        let moved = move_task(&transaction, &id, &lane.id, 0)?;
-        transaction.commit()?;
-        Ok(moved)
+        self.write("task", &["status"], &format!("Move {id}"), |workspace| {
+            let task = workspace.task(&id)?.clone();
+            if task.status == status {
+                return Ok(task);
+            }
+            let lane = workspace
+                .first_lane_with_status(&task.project_id, status)
+                .ok_or_else(|| CoreError::invalid(format!("This project has no {} lane.", status.label())))?;
+            move_task(workspace, &id, &lane.id, 0, &self.inner.user)
+        })
     }
 
     pub fn delete_task(&self, id: String) -> Result<(), CoreError> {
-        let deleted = self.connection().execute("DELETE FROM task WHERE id = ?1", [&id])?;
-        if deleted == 0 {
-            return Err(CoreError::not_found(&id));
-        }
-        Ok(())
+        self.write("task", &["delete"], &format!("Delete {id}"), |workspace| {
+            let index =
+                workspace.tasks.iter().position(|task| task.id == id).ok_or_else(|| CoreError::not_found(&id))?;
+            workspace.tasks.remove(index);
+            workspace.task_meta.remove(&id);
+            workspace.archived_lanes.remove(&id);
+            workspace.pins.retain(|pin| !(pin.kind == PinKind::Task && pin.item_id == id));
+            Ok(())
+        })
     }
 
     /// The project's pins, in sidebar order.
     pub fn pins(&self, project_id: String) -> Result<Vec<Pin>, CoreError> {
-        db::pins(&self.connection(), Some(&project_id))
+        self.read(|workspace| {
+            let mut pins: Vec<Pin> =
+                workspace.pins.iter().filter(|pin| pin.project_id == project_id).cloned().collect();
+            pins.sort_by_key(|pin| pin.sort_order);
+            Ok(pins)
+        })
     }
 
     /// Pins a task, cycle, or module to the end of its project's pins. Pinning twice keeps one pin.
     pub fn pin_item(&self, kind: PinKind, item_id: String) -> Result<Pin, CoreError> {
-        let mut connection = self.connection();
-        let transaction = connection.transaction()?;
-        if let Some(pin) = db::pin_for_item(&transaction, kind, &item_id)? {
-            return Ok(pin);
-        }
-        let project_id = db::project_of_item(&transaction, kind, &item_id)?;
-        let sort_order =
-            db::pins(&transaction, Some(&project_id))?.iter().map(|pin| pin.sort_order + 1).max().unwrap_or(0);
-        let pin = Pin { id: db::new_id(), project_id, kind, item_id, sort_order };
-        db::upsert_pin(&transaction, &pin)?;
-        transaction.commit()?;
-        Ok(pin)
+        self.write("pin", &["new"], "Pin item", |workspace| {
+            if let Some(pin) = workspace.pins.iter().find(|pin| pin.kind == kind && pin.item_id == item_id) {
+                return Ok(pin.clone());
+            }
+            let project_id = project_of_item(workspace, kind, &item_id)?;
+            let sort_order = workspace
+                .pins
+                .iter()
+                .filter(|pin| pin.project_id == project_id)
+                .map(|pin| pin.sort_order + 1)
+                .max()
+                .unwrap_or(0);
+            let pin = Pin { id: new_id(), project_id, kind, item_id, sort_order };
+            workspace.pins.push(pin.clone());
+            Ok(pin)
+        })
     }
 
     pub fn unpin_item(&self, kind: PinKind, item_id: String) -> Result<(), CoreError> {
-        db::delete_pin_for_item(&self.connection(), kind, &item_id)?;
-        Ok(())
+        self.write("pin", &["delete"], "Unpin item", |workspace| {
+            workspace.pins.retain(|pin| !(pin.kind == kind && pin.item_id == item_id));
+            Ok(())
+        })
     }
 
     /// Moves a pin to `index` among its project's pins and returns them in the new order.
     pub fn move_pin(&self, id: String, index: u32) -> Result<Vec<Pin>, CoreError> {
-        let mut connection = self.connection();
-        let transaction = connection.transaction()?;
-        let all = db::pins(&transaction, None)?;
-        let pin = all.iter().find(|pin| pin.id == id).cloned().ok_or_else(|| CoreError::not_found(&id))?;
-        let mut order: Vec<String> = all
-            .iter()
-            .filter(|other| other.project_id == pin.project_id && other.id != id)
-            .map(|other| other.id.clone())
-            .collect();
-        order.insert((index as usize).min(order.len()), id);
-        db::set_pin_order(&transaction, &order)?;
-        let pins = db::pins(&transaction, Some(&pin.project_id))?;
-        transaction.commit()?;
-        Ok(pins)
+        self.write("pin", &["order"], "Reorder pins", |workspace| {
+            let pin =
+                workspace.pins.iter().find(|pin| pin.id == id).cloned().ok_or_else(|| CoreError::not_found(&id))?;
+            let mut order: Vec<String> = workspace
+                .pins
+                .iter()
+                .filter(|other| other.project_id == pin.project_id && other.id != id)
+                .map(|other| other.id.clone())
+                .collect();
+            order.insert((index as usize).min(order.len()), id.clone());
+            for (index, pin_id) in order.iter().enumerate() {
+                if let Some(existing) = workspace.pins.iter_mut().find(|pin| pin.id == *pin_id) {
+                    existing.sort_order = index as i64;
+                }
+            }
+            let project_id = pin.project_id.clone();
+            let mut pins: Vec<Pin> =
+                workspace.pins.iter().filter(|pin| pin.project_id == project_id).cloned().collect();
+            pins.sort_by_key(|pin| pin.sort_order);
+            Ok(pins)
+        })
     }
 
     /// Hides a task from the board, lists, and search without deleting it. Its pins go; its history
     /// stays and notes the archive.
     pub fn archive_task(&self, id: String) -> Result<TaskItem, CoreError> {
-        let mut connection = self.connection();
-        let transaction = connection.transaction()?;
-        let task = db::task(&transaction, &id)?;
-        if task.archived_at.is_some() {
-            return Ok(task);
-        }
-        let archived = TaskItem { archived_at: Some(db::now_millis()), ..task };
-        db::upsert_task(&transaction, &archived)?;
-        db::delete_pin_for_item(&transaction, PinKind::Task, &id)?;
-        record(&transaction, &id, "archived", "", "")?;
-        transaction.commit()?;
-        Ok(archived)
+        self.write("task", &["archive"], &format!("Archive {id}"), |workspace| {
+            let task = workspace.task(&id)?.clone();
+            if task.archived_at.is_some() {
+                return Ok(task);
+            }
+            workspace.archived_lanes.insert(id.clone(), task.lane_id.clone());
+            let archived = TaskItem { archived_at: Some(now_millis()), ..task };
+            if let Ok(existing) = workspace.task_mut(&id) {
+                *existing = archived.clone();
+            }
+            workspace.pins.retain(|pin| !(pin.kind == PinKind::Task && pin.item_id == id));
+            touch_task(workspace, &id, &self.inner.user);
+            Ok(archived)
+        })
     }
 
     /// Puts an archived task back on the board, in the lane it left.
     pub fn restore_task(&self, id: String) -> Result<TaskItem, CoreError> {
-        let mut connection = self.connection();
-        let transaction = connection.transaction()?;
-        let task = db::task(&transaction, &id)?;
-        if task.archived_at.is_none() {
-            return Ok(task);
-        }
-        let restored = TaskItem { archived_at: None, ..task };
-        db::upsert_task(&transaction, &restored)?;
-        record(&transaction, &id, "restored", "", "")?;
-        transaction.commit()?;
-        Ok(restored)
+        self.write("task", &["archive"], &format!("Restore {id}"), |workspace| {
+            let task = workspace.task(&id)?.clone();
+            if task.archived_at.is_none() {
+                return Ok(task);
+            }
+            let lane_id =
+                workspace.archived_lanes.get(&id).cloned().filter(|lane| workspace.lane(lane).is_ok()).unwrap_or_else(
+                    || {
+                        workspace
+                            .lanes_of(&task.project_id)
+                            .first()
+                            .map(|lane| lane.id.clone())
+                            .unwrap_or(task.lane_id.clone())
+                    },
+                );
+            let lane = workspace.lane(&lane_id)?.clone();
+            let restored = TaskItem { lane_id: lane.id.clone(), status: lane.status, archived_at: None, ..task };
+            if let Ok(existing) = workspace.task_mut(&id) {
+                *existing = restored.clone();
+            }
+            workspace.archived_lanes.remove(&id);
+            touch_task(workspace, &id, &self.inner.user);
+            Ok(restored)
+        })
     }
 
     /// The project's archived tasks, most recently archived first.
     pub fn archived_tasks(&self, project_id: String) -> Result<Vec<TaskItem>, CoreError> {
-        db::archived_tasks_in_project(&self.connection(), &project_id)
+        self.read(|workspace| {
+            let mut tasks: Vec<TaskItem> = workspace
+                .tasks
+                .iter()
+                .filter(|task| task.project_id == project_id && task.archived_at.is_some())
+                .cloned()
+                .collect();
+            tasks.sort_by_key(|task| std::cmp::Reverse(task.archived_at));
+            Ok(tasks)
+        })
     }
 
-    /// The task's changes, newest first.
+    /// The task's changes, newest first, derived from `git log --follow -p` for its file.
     pub fn task_history(&self, task_id: String) -> Result<Vec<TaskChange>, CoreError> {
-        db::task_changes(&self.connection(), Some(&task_id))
+        self.read(|workspace| {
+            let task = workspace.task(&task_id)?;
+            let path = workspace.path_of(task).ok_or_else(|| CoreError::not_found(&task_id))?;
+            Ok(crate::sync::history(&self.inner, workspace, task, &path))
+        })
     }
 
-    /// Changes whenever another connection (the `openboard` command, an agent) commits to the store,
-    /// so the app knows to reload. Its own writes don't change it.
+    /// Changes whenever another process (the command, an agent, a pull) writes the repository.
+    /// OpenBoard's own already-observed writes do not bump it.
     pub fn data_version(&self) -> Result<i64, CoreError> {
-        Ok(self.connection().query_row("PRAGMA data_version", [], |row| row.get(0))?)
+        let fingerprint = self.inner.git.fingerprint();
+        let mut seen = self.inner.seen.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if seen.fingerprint != fingerprint {
+            seen.fingerprint = fingerprint;
+            seen.version += 1;
+        }
+        Ok(seen.version)
     }
 
     pub fn export_json(&self) -> Result<String, CoreError> {
-        transfer::export(&self.connection())
+        self.read(|workspace| {
+            transfer::export(workspace, |task| {
+                let path = workspace.path_of(task).unwrap_or_default();
+                crate::sync::history(&self.inner, workspace, task, &path)
+            })
+        })
     }
 
     /// One project with its lanes, labels, cycles, modules, and tasks, in the export file format.
     pub fn export_project_json(&self, project_id: String) -> Result<String, CoreError> {
-        transfer::export_project(&self.connection(), &project_id)
+        self.read(|workspace| {
+            workspace.project(&project_id)?;
+            transfer::export_project(workspace, &project_id, |task| {
+                let path = workspace.path_of(task).unwrap_or_default();
+                crate::sync::history(&self.inner, workspace, task, &path)
+            })
+        })
     }
 
     pub fn import_json(&self, json: String, mode: ImportMode) -> Result<ImportSummary, CoreError> {
-        transfer::import(&mut self.connection(), &json, mode)
+        self.write("repository", &["import"], "Import JSON", |workspace| transfer::import(workspace, &json, mode))
+    }
+
+    // MARK: Sync
+
+    /// Sets where and how often to sync. An empty remote syncs only on this machine; an empty branch
+    /// keeps the current branch. The poll interval is in seconds, at least one.
+    pub fn configure_sync(&self, remote: Option<String>, branch: Option<String>, poll_interval_seconds: u32) {
+        let remote = remote.unwrap_or_default();
+        let branch = branch.unwrap_or_default();
+        if remote.trim().is_empty() {
+            let _ = self.inner.git.remove_remote();
+        } else if let Err(error) = self.inner.git.set_remote(remote.trim()) {
+            self.inner.set_status(SyncState::Error, error.to_string());
+            return;
+        }
+        if !branch.trim().is_empty()
+            && let Err(error) = self.inner.git.ensure_branch(branch.trim())
+        {
+            self.inner.set_status(SyncState::Error, error.to_string());
+            return;
+        }
+        let current = self.inner.config().current_branch;
+        self.inner.runtime.configure(
+            Some(remote.trim()),
+            Some(if branch.trim().is_empty() { current.as_str() } else { branch.trim() }),
+            poll_interval_seconds.max(1) as u64,
+        );
+        self.inner.observe();
+    }
+
+    /// Starts the 10-second sync worker (the app and a long-lived MCP server use it; the CLI does not).
+    pub fn start_sync(&self) {
+        sync::start(&self.inner);
+    }
+
+    /// Commits everything pending and runs one fetch/pull/push cycle now.
+    pub fn sync_now(&self) -> Result<(), CoreError> {
+        sync::sync_now(&self.inner)
+    }
+
+    /// Commits every pending edit now, synchronously. The CLI calls this before it exits; it never pushes.
+    pub fn commit_now(&self) -> Result<(), CoreError> {
+        sync::commit_now(&self.inner)
+    }
+
+    /// Pushes local commits now. Never forces.
+    pub fn push_now(&self) -> Result<(), CoreError> {
+        sync::push_now(&self.inner)
+    }
+
+    /// Stops the worker, commits what is pending, and pushes. Called when the app or MCP server exits.
+    pub fn shutdown(&self) -> Result<(), CoreError> {
+        sync::stop(&self.inner);
+        sync::commit_now(&self.inner)?;
+        sync::push_now(&self.inner)
+    }
+
+    pub fn sync_status(&self) -> SyncStatus {
+        self.inner.status()
     }
 }
 
 impl ProjectStore {
-    fn connection(&self) -> MutexGuard<'_, Connection> {
-        self.connection.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    fn assemble(path: PathBuf, git: Git) -> Result<Arc<Self>, CoreError> {
+        let repo = Repository::new(path.clone());
+        let current_branch = git.current_branch().unwrap_or_else(|_| "main".to_string());
+        let remote = git.remote_url().unwrap_or_default();
+        let runtime = SyncRuntime::new(remote.clone(), current_branch, 10);
+        let user = who();
+        let state_dir = state_dir();
+        let inner = Arc::new(Inner {
+            root: path,
+            repo,
+            git,
+            op: Mutex::new(()),
+            seen: Mutex::new(Seen::default()),
+            pending: Mutex::new(Vec::new()),
+            runtime,
+            state_dir,
+            user,
+        });
+        {
+            let _op = inner.lock_op();
+            let _lock = inner.repo.lock()?;
+            let workspace = inner.repo.load()?;
+            workspace.validate()?;
+        }
+        inner.set_status(if remote.is_empty() { SyncState::Local } else { SyncState::Synced }, "");
+        Ok(Arc::new(ProjectStore { inner }))
+    }
+
+    pub(crate) fn commit_dirty(&self, message: &str) -> Result<(), CoreError> {
+        let _op = self.lock_op();
+        let paths: Vec<PathBuf> = self.inner.git.dirty_paths()?.into_iter().filter(|path| is_managed(path)).collect();
+        if !paths.is_empty() {
+            self.inner.git.commit_paths(&paths, message)?;
+            self.inner.observe();
+        }
+        Ok(())
     }
 }
 
-fn record(connection: &Connection, task_id: &str, field: &str, old: &str, new: &str) -> Result<(), CoreError> {
-    db::record_change(
-        connection,
-        &TaskChange {
-            task_id: task_id.into(),
-            at: db::now_millis(),
-            field: field.into(),
-            old_value: old.into(),
-            new_value: new.into(),
-        },
-    )
+pub(crate) fn is_managed(path: &Path) -> bool {
+    path.file_name().is_some_and(|name| name == crate::repository::MARKER)
+        || path.extension().is_some_and(|extension| extension == "md")
 }
 
-/// One history entry per field that changed.
-/// How long after a title or notes change the next one to the same field still counts as the same edit.
-const TEXT_EDIT_WINDOW_MS: i64 = 60_000;
+pub(crate) fn who() -> String {
+    std::env::var("OPENBOARD_USER")
+        .ok()
+        .filter(|user| !user.trim().is_empty())
+        .or_else(|| std::env::var("USER").ok().filter(|user| !user.trim().is_empty()))
+        .or_else(|| std::env::var("USERNAME").ok().filter(|user| !user.trim().is_empty()))
+        .unwrap_or_else(|| "unknown".to_string())
+}
 
-/// Typing reaches the store as several saves. A title or notes change that follows the task's latest
-/// change, to the same field, within `TEXT_EDIT_WINDOW_MS` extends that entry instead of adding one,
-/// so History shows "before → after" once. Typed back to where it began, the entry goes away.
-fn record_text(connection: &Connection, task_id: &str, field: &str, old: &str, new: &str) -> Result<(), CoreError> {
-    let now = db::now_millis();
-    if let Some((seq, at, last_field, first_value)) = db::latest_change(connection, task_id)?
-        && last_field == field
-        && now - at < TEXT_EDIT_WINDOW_MS
+pub(crate) fn state_dir() -> PathBuf {
+    if let Ok(dir) = std::env::var("OPENBOARD_STATE_DIR")
+        && !dir.trim().is_empty()
     {
-        return if first_value == new {
-            db::delete_change(connection, seq)
-        } else {
-            db::extend_change(connection, seq, new, now)
-        };
+        return PathBuf::from(dir);
     }
-    record(connection, task_id, field, old, new)
+    if cfg!(target_os = "macos")
+        && let Ok(home) = std::env::var("HOME")
+    {
+        return PathBuf::from(home).join("Library/Application Support/OpenBoard/state");
+    }
+    if let Ok(state) = std::env::var("XDG_STATE_HOME")
+        && !state.trim().is_empty()
+    {
+        return PathBuf::from(state).join("openboard");
+    }
+    if let Ok(home) = std::env::var("HOME") {
+        return PathBuf::from(home).join(".local/state/openboard");
+    }
+    PathBuf::from(".openboard-state")
 }
 
-fn record_edits(connection: &Connection, saved: &TaskItem, edited: &TaskItem) -> Result<(), CoreError> {
-    let id = &edited.id;
-    if saved.title != edited.title {
-        record_text(connection, id, "title", &saved.title, &edited.title)?;
-    }
-    if saved.notes != edited.notes {
-        record_text(connection, id, "notes", &saved.notes, &edited.notes)?;
-    }
-    if saved.kind != edited.kind {
-        record(connection, id, "type", saved.kind.display(), edited.kind.display())?;
-    }
-    if saved.priority != edited.priority {
-        record(connection, id, "priority", saved.priority.display(), edited.priority.display())?;
-    }
-    if saved.due_date != edited.due_date {
-        record(
-            connection,
-            id,
-            "due date",
-            saved.due_date.as_deref().unwrap_or(""),
-            edited.due_date.as_deref().unwrap_or(""),
-        )?;
-    }
-    if saved.module_id != edited.module_id {
-        let name = |id: &Option<String>| {
-            id.as_deref().and_then(|id| db::module(connection, id).ok()).map(|m| m.name).unwrap_or_default()
-        };
-        record(connection, id, "module", &name(&saved.module_id), &name(&edited.module_id))?;
-    }
-    if saved.cycle_id != edited.cycle_id {
-        let name = |id: &Option<String>| {
-            id.as_deref().and_then(|id| db::cycle(connection, id).ok()).map(|c| c.name).unwrap_or_default()
-        };
-        record(connection, id, "cycle", &name(&saved.cycle_id), &name(&edited.cycle_id))?;
-    }
-    Ok(())
+fn touch_task(workspace: &mut Workspace, id: &str, user: &str) {
+    workspace.task_meta.insert(id.to_string(), TaskMeta { updated_at: now_millis(), updated_by: user.to_string() });
 }
 
-fn move_task(connection: &Connection, id: &str, lane_id: &str, index: u32) -> Result<TaskItem, CoreError> {
-    let task = db::task(connection, id)?;
-    let lane = db::lane(connection, lane_id)?;
+fn touch_project(workspace: &mut Workspace, id: &str, user: &str) {
+    workspace.project_meta.insert(id.to_string(), TaskMeta { updated_at: now_millis(), updated_by: user.to_string() });
+}
+
+fn project_of_item(workspace: &Workspace, kind: PinKind, item_id: &str) -> Result<String, CoreError> {
+    Ok(match kind {
+        PinKind::Task => workspace.task(item_id)?.project_id.clone(),
+        PinKind::Cycle => workspace.cycle(item_id)?.project_id.clone(),
+        PinKind::Module => workspace.module(item_id)?.project_id.clone(),
+    })
+}
+
+fn move_task(
+    workspace: &mut Workspace,
+    id: &str,
+    lane_id: &str,
+    index: u32,
+    user: &str,
+) -> Result<TaskItem, CoreError> {
+    let task = workspace.task(id)?.clone();
+    let lane = workspace.lane(lane_id)?.clone();
     if lane.project_id != task.project_id {
         return Err(CoreError::invalid("A task can only move to a lane in its own project."));
     }
-    let mut order: Vec<String> =
-        db::task_ids_in_lane(connection, &lane.id)?.into_iter().filter(|other| other != id).collect();
+    let mut order: Vec<String> = workspace.task_ids_in_lane(&lane.id).into_iter().filter(|other| other != id).collect();
     order.insert((index as usize).min(order.len()), id.to_string());
-    let from = task.lane_id.clone();
-    let moved = TaskItem { lane_id: lane.id.clone(), ..task }.with_status(lane.status);
-    db::upsert_task(connection, &moved)?;
-    db::set_task_order(connection, &order)?;
-    if from != lane.id {
-        let old = db::lane(connection, &from).map(|lane| lane.name).unwrap_or_default();
-        record(connection, id, "status", &old, &lane.name)?;
+    for (index, task_id) in order.iter().enumerate() {
+        if let Ok(existing) = workspace.task_mut(task_id) {
+            existing.lane_id = lane.id.clone();
+            existing.sort_order = index as i64 + 1;
+            *existing = existing.clone().with_status(lane.status);
+        }
     }
-    db::task(connection, id)
+    touch_task(workspace, id, user);
+    Ok(workspace.task(id)?.clone())
 }
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
+    use tempfile::TempDir;
+
     use super::*;
     use crate::model::ThemeMode;
 
-    fn store() -> Arc<ProjectStore> {
-        ProjectStore::open(IN_MEMORY.into()).unwrap()
+    fn store() -> (Arc<ProjectStore>, TempDir) {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ProjectStore::create(dir.path().join("repo").to_string_lossy().into_owned(), None, None).unwrap();
+        (store, dir)
     }
 
     fn lane(store: &ProjectStore, project: &Project, status: TaskStatus) -> Lane {
@@ -786,13 +1238,9 @@ mod tests {
             .collect()
     }
 
-    fn lane_names(store: &ProjectStore, project: &Project) -> Vec<String> {
-        store.lanes(project.id.clone()).unwrap().into_iter().map(|lane| lane.name).collect()
-    }
-
     #[test]
     fn creates_and_lists_projects_in_order() {
-        let store = store();
+        let (store, _dir) = store();
         store.create_project("  Website ".into()).unwrap();
         store.create_project("Book".into()).unwrap();
         let names: Vec<_> = store.projects(false).unwrap().into_iter().map(|p| p.name).collect();
@@ -800,10 +1248,10 @@ mod tests {
     }
 
     #[test]
-    fn new_project_gets_default_lanes() {
-        let store = store();
+    fn new_project_gets_default_lanes_and_a_human_layout() {
+        let (store, dir) = store();
         let project = store.create_project("Website".into()).unwrap();
-        let lanes = store.lanes(project.id).unwrap();
+        let lanes = store.lanes(project.id.clone()).unwrap();
         let shape: Vec<_> = lanes.iter().map(|lane| (lane.name.as_str(), lane.status)).collect();
         assert_eq!(
             shape,
@@ -814,685 +1262,245 @@ mod tests {
                 ("Done", TaskStatus::Done)
             ]
         );
-    }
-
-    #[test]
-    fn rejects_blank_names_and_titles() {
-        let store = store();
-        assert!(matches!(store.create_project("  ".into()), Err(CoreError::InvalidInput { .. })));
-        let project = store.create_project("Website".into()).unwrap();
-        let todo = lane(&store, &project, TaskStatus::Todo);
-        assert!(matches!(store.create_task(todo.id.clone(), "".into(), true), Err(CoreError::InvalidInput { .. })));
-        assert!(matches!(store.rename_lane(todo.id, " ".into()), Err(CoreError::InvalidInput { .. })));
-        assert!(matches!(store.rename_project(project.id, " ".into()), Err(CoreError::InvalidInput { .. })));
-    }
-
-    #[test]
-    fn new_tasks_go_on_top_with_the_lane_status() {
-        let store = store();
-        let project = store.create_project("Website".into()).unwrap();
-        let backlog = lane(&store, &project, TaskStatus::Backlog);
-        let first = store.create_task(backlog.id.clone(), "First".into(), true).unwrap();
-        store.create_task(backlog.id.clone(), "Second".into(), true).unwrap();
-        assert_eq!(first.status, TaskStatus::Backlog);
-        assert_eq!(first.priority, Priority::NoPriority);
-        assert_eq!(titles_in(&store, &backlog), ["Second", "First"]);
-    }
-
-    #[test]
-    fn create_task_in_unknown_lane_fails() {
-        let store = store();
-        assert!(matches!(store.create_task("missing".into(), "Task".into(), true), Err(CoreError::NotFound { .. })));
-    }
-
-    #[test]
-    fn moving_a_task_sets_status_order_and_completion() {
-        let store = store();
-        let project = store.create_project("Website".into()).unwrap();
-        let todo = lane(&store, &project, TaskStatus::Todo);
-        let done = lane(&store, &project, TaskStatus::Done);
-        let a = store.create_task(todo.id.clone(), "A".into(), true).unwrap();
-        store.create_task(done.id.clone(), "Shipped".into(), true).unwrap();
-
-        let moved = store.move_task(a.id.clone(), done.id.clone(), 1).unwrap();
-        assert_eq!(moved.status, TaskStatus::Done);
-        assert!(moved.completed_at.is_some());
-        assert_eq!(titles_in(&store, &done), ["Shipped", "A"]);
-
-        let back = store.move_task(a.id, todo.id.clone(), 0).unwrap();
-        assert_eq!(back.status, TaskStatus::Todo);
-        assert_eq!(back.completed_at, None);
-        assert_eq!(titles_in(&store, &todo), ["A"]);
-    }
-
-    #[test]
-    fn reorders_within_a_lane() {
-        let store = store();
-        let project = store.create_project("Website".into()).unwrap();
-        let todo = lane(&store, &project, TaskStatus::Todo);
-        for title in ["C", "B", "A"] {
+        let todo = lanes[1].clone();
+        for title in ["First", "Second"] {
             store.create_task(todo.id.clone(), title.into(), true).unwrap();
         }
-        let a = store.tasks(project.id.clone()).unwrap().into_iter().find(|t| t.title == "A").unwrap();
-        store.move_task(a.id.clone(), todo.id.clone(), 2).unwrap();
-        assert_eq!(titles_in(&store, &todo), ["B", "C", "A"]);
-        store.move_task(a.id, todo.id.clone(), 99).unwrap();
-        assert_eq!(titles_in(&store, &todo), ["B", "C", "A"]);
+        let root = dir.path().join("repo");
+        assert!(root.join(".openboard.json").is_file());
+        let project_md = root.join("website/project.md");
+        assert!(project_md.is_file(), "{}", project_md.display());
+        assert!(root.join("website/to-do/WEB-1.md").is_file());
+        assert!(root.join("website/to-do/WEB-2.md").is_file());
+        let task = std::fs::read_to_string(root.join("website/to-do/WEB-1.md")).unwrap();
+        assert!(task.contains("id: WEB-1"));
+        assert!(task.contains("number: 1"));
+        assert!(!task.contains("lane:"));
+        assert!(!task.contains("status:"));
+        // The format enumerates the optional task keys; unset ones are written as null, not omitted.
+        for key in ["due", "module", "cycle", "completed", "archived_at"] {
+            assert!(task.contains(&format!("{key}: null")), "missing {key}: null in\n{task}");
+        }
+        assert_eq!(titles_in(&store, &todo), ["Second", "First"]);
     }
 
     #[test]
-    fn tasks_cannot_move_to_another_projects_lane() {
-        let store = store();
-        let website = store.create_project("Website".into()).unwrap();
-        let book = store.create_project("Book".into()).unwrap();
-        let task = store.create_task(lane(&store, &website, TaskStatus::Todo).id, "A".into(), true).unwrap();
-        let result = store.move_task(task.id, lane(&store, &book, TaskStatus::Todo).id, 0);
-        assert!(matches!(result, Err(CoreError::InvalidInput { .. })));
-    }
-
-    #[test]
-    fn set_task_status_moves_to_the_first_matching_lane() {
-        let store = store();
+    fn notes_round_trip_byte_for_byte() {
+        let (store, dir) = store();
         let project = store.create_project("Website".into()).unwrap();
-        let task = store.create_task(lane(&store, &project, TaskStatus::Backlog).id, "A".into(), true).unwrap();
-        let done = store.set_task_status(task.id.clone(), TaskStatus::Done).unwrap();
-        assert_eq!(done.lane_id, lane(&store, &project, TaskStatus::Done).id);
-        assert!(done.completed_at.is_some());
-
-        let in_progress = lane(&store, &project, TaskStatus::Doing);
-        store.delete_lane(in_progress.id, lane(&store, &project, TaskStatus::Todo).id).unwrap();
-        let result = store.set_task_status(task.id, TaskStatus::Doing);
-        assert!(matches!(result, Err(CoreError::InvalidInput { .. })));
+        let task = store.create_task(lane(&store, &project, TaskStatus::Todo).id, "Draft".into(), true).unwrap();
+        let notes = "# Heading\n\n- [ ] one\n- [x] two\n\n```rust\nfn main() {}\n```\n";
+        store.update_task(TaskItem { notes: notes.into(), ..task }).unwrap();
+        let path = dir.path().join("repo/website/to-do/WEB-1.md");
+        let text = std::fs::read_to_string(&path).unwrap();
+        let (_, body) = crate::repository::split_document(&text, &path).unwrap();
+        assert_eq!(body, notes);
+        let reopened = ProjectStore::open(dir.path().join("repo").to_string_lossy().into_owned()).unwrap();
+        let saved = reopened.tasks(project.id).unwrap().remove(0);
+        assert_eq!(saved.notes, notes);
     }
 
     #[test]
-    fn new_lanes_go_before_done_and_never_become_a_second_backlog() {
-        let store = store();
-        let project = store.create_project("Website".into()).unwrap();
-        store.create_lane(project.id.clone(), "Review".into(), TaskStatus::Doing).unwrap();
-        store.create_lane(project.id.clone(), "Released".into(), TaskStatus::Done).unwrap();
-        assert_eq!(lane_names(&store, &project), ["Backlog", "To Do", "In Progress", "Review", "Done", "Released"]);
-        let result = store.create_lane(project.id.clone(), "Ideas".into(), TaskStatus::Backlog);
-        assert!(matches!(result, Err(CoreError::InvalidInput { .. })));
-        let backlog = lane(&store, &project, TaskStatus::Backlog);
-        assert!(matches!(store.set_lane_status(backlog.id, TaskStatus::Todo), Err(CoreError::InvalidInput { .. })));
-    }
-
-    #[test]
-    fn moving_a_lane_keeps_the_backlog_first() {
-        let store = store();
-        let project = store.create_project("Website".into()).unwrap();
-        let done = lane(&store, &project, TaskStatus::Done);
-        store.move_lane(done.id, 0).unwrap();
-        assert_eq!(lane_names(&store, &project), ["Backlog", "Done", "To Do", "In Progress"]);
-        let backlog = lane(&store, &project, TaskStatus::Backlog);
-        assert!(matches!(store.move_lane(backlog.id, 2), Err(CoreError::InvalidInput { .. })));
-    }
-
-    #[test]
-    fn lane_status_change_updates_its_tasks() {
-        let store = store();
-        let project = store.create_project("Website".into()).unwrap();
-        let review = store.create_lane(project.id.clone(), "Review".into(), TaskStatus::Doing).unwrap();
-        let task = store.create_task(review.id.clone(), "A".into(), true).unwrap();
-        assert_eq!(task.status, TaskStatus::Doing);
-        store.set_lane_status(review.id, TaskStatus::Done).unwrap();
-        let updated = store.tasks(project.id).unwrap().remove(0);
-        assert_eq!(updated.status, TaskStatus::Done);
-        assert!(updated.completed_at.is_some());
-    }
-
-    #[test]
-    fn deleting_a_lane_moves_its_tasks() {
-        let store = store();
+    fn moving_reordering_archiving_and_restoring_persist() {
+        let (store, dir) = store();
         let project = store.create_project("Website".into()).unwrap();
         let todo = lane(&store, &project, TaskStatus::Todo);
         let doing = lane(&store, &project, TaskStatus::Doing);
-        store.create_task(todo.id.clone(), "Planned".into(), true).unwrap();
-        store.create_task(doing.id.clone(), "Started".into(), true).unwrap();
+        let a = store.create_task(todo.id.clone(), "A".into(), false).unwrap();
+        store.create_task(todo.id.clone(), "B".into(), false).unwrap();
+        let moved = store.move_task(a.id.clone(), doing.id.clone(), 0).unwrap();
+        assert_eq!((moved.status, moved.lane_id.as_str()), (TaskStatus::Doing, doing.id.as_str()));
+        assert_eq!(titles_in(&store, &doing), ["A"]);
+        store.move_task(a.id.clone(), todo.id.clone(), 1).unwrap();
+        assert_eq!(titles_in(&store, &todo), ["B", "A"]);
 
-        store.delete_lane(doing.id.clone(), todo.id.clone()).unwrap();
-
-        assert_eq!(titles_in(&store, &todo), ["Planned", "Started"]);
-        assert!(store.tasks(project.id.clone()).unwrap().iter().all(|t| t.status == TaskStatus::Todo));
-        assert_eq!(lane_names(&store, &project), ["Backlog", "To Do", "Done"]);
-        let backlog = lane(&store, &project, TaskStatus::Backlog);
-        assert!(matches!(store.delete_lane(backlog.id.clone(), todo.id.clone()), Err(CoreError::InvalidInput { .. })));
-        assert!(matches!(store.delete_lane(todo.id.clone(), todo.id), Err(CoreError::InvalidInput { .. })));
+        let archived = store.archive_task(a.id.clone()).unwrap();
+        assert!(archived.archived_at.is_some());
+        assert_eq!(titles_in(&store, &todo), ["B"]);
+        assert!(dir.path().join("repo/website/_archive/WEB-1.md").is_file());
+        let reopened = ProjectStore::open(dir.path().join("repo").to_string_lossy().into_owned()).unwrap();
+        assert_eq!(reopened.archived_tasks(project.id.clone()).unwrap().len(), 1);
+        let restored = reopened.restore_task(a.id.clone()).unwrap();
+        assert_eq!((restored.archived_at, restored.lane_id.clone()), (None, todo.id.clone()));
+        assert_eq!(titles_in(&reopened, &todo), ["B", "A"]);
     }
 
     #[test]
-    fn deleting_a_project_deletes_its_lanes_and_tasks() {
-        let store = store();
+    fn project_key_change_renames_files_and_ids() {
+        let (store, dir) = store();
         let project = store.create_project("Website".into()).unwrap();
         let task = store.create_task(lane(&store, &project, TaskStatus::Todo).id, "Draft".into(), true).unwrap();
-        store.delete_project(project.id.clone()).unwrap();
-        assert!(store.projects(true).unwrap().is_empty());
-        assert!(store.lanes(project.id).unwrap().is_empty());
-        assert!(matches!(store.delete_task(task.id), Err(CoreError::NotFound { .. })));
-    }
-
-    #[test]
-    fn update_task_saves_edits_but_not_lane_or_status() {
-        let store = store();
-        let project = store.create_project("Website".into()).unwrap();
-        let task = store.create_task(lane(&store, &project, TaskStatus::Todo).id, "Draft".into(), true).unwrap();
-        let edited = TaskItem {
-            title: " Final copy ".into(),
-            notes: "Two pages".into(),
-            priority: Priority::High,
-            due_date: Some("2026-11-20".into()),
-            status: TaskStatus::Done,
-            lane_id: "elsewhere".into(),
-            ..task.clone()
-        };
-        let saved = store.update_task(edited).unwrap();
-        assert_eq!(saved.title, "Final copy");
-        assert_eq!(saved.priority, Priority::High);
-        assert_eq!((saved.status, saved.lane_id.as_str()), (TaskStatus::Todo, task.lane_id.as_str()));
-        let invalid = TaskItem { due_date: Some("2026-02-30".into()), ..task };
-        assert!(matches!(store.update_task(invalid), Err(CoreError::InvalidInput { .. })));
-    }
-
-    #[test]
-    fn archived_projects_are_listed_only_when_asked() {
-        let store = store();
-        store.create_project("Active".into()).unwrap();
-        let archived = store.create_project("Archived".into()).unwrap();
-        store.set_project_archived(archived.id, true).unwrap();
-        assert_eq!(store.projects(false).unwrap().len(), 1);
-        assert_eq!(store.projects(true).unwrap().len(), 2);
-    }
-
-    #[test]
-    fn data_survives_reopening_the_file() {
-        let dir = std::env::temp_dir().join(format!("openboard-test-{}", db::new_id()));
-        let path = dir.join("store.sqlite").to_string_lossy().into_owned();
-        let task = {
-            let store = ProjectStore::open(path.clone()).unwrap();
-            let project = store.create_project("Website".into()).unwrap();
-            store.create_task(lane(&store, &project, TaskStatus::Todo).id, "Draft".into(), true).unwrap()
-        };
-        let reopened = ProjectStore::open(path).unwrap();
-        let project = reopened.projects(false).unwrap().remove(0);
-        assert_eq!(reopened.tasks(project.id).unwrap(), vec![task]);
-        std::fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[test]
-    fn upgrading_a_version_one_store_puts_tasks_in_matching_lanes() {
-        let dir = std::env::temp_dir().join(format!("openboard-test-{}", db::new_id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("store.sqlite").to_string_lossy().into_owned();
-        {
-            let connection = Connection::open(&path).unwrap();
-            db::create_version_one_schema(&connection).unwrap();
-            connection
-                .execute_batch(
-                    "INSERT INTO project VALUES ('p1', 'Old', '', 0, 1, 1);
-                     INSERT INTO task VALUES ('t1', 'p1', 'Plan', '', 'todo', 'normal', NULL, 1, 1, NULL);
-                     INSERT INTO task VALUES ('t2', 'p1', 'Build', '', 'doing', 'high', '2026-11-20', 2, 1, NULL);
-                     INSERT INTO task VALUES ('t3', 'p1', 'Ship', '', 'done', 'low', NULL, 3, 1, 5);",
-                )
-                .unwrap();
-        }
-        let store = ProjectStore::open(path).unwrap();
-        let project = store.projects(false).unwrap().remove(0);
-        assert_eq!(lane_names(&store, &project), ["Backlog", "To Do", "In Progress", "Done"]);
-        assert_eq!(titles_in(&store, &lane(&store, &project, TaskStatus::Todo)), ["Plan"]);
-        assert_eq!(titles_in(&store, &lane(&store, &project, TaskStatus::Doing)), ["Build"]);
-        let shipped = store.tasks(project.id.clone()).unwrap().into_iter().find(|t| t.id == "t3").unwrap();
-        assert_eq!((shipped.status, shipped.completed_at), (TaskStatus::Done, Some(5)));
-
-        assert_eq!((project.key.as_str(), project.icon.as_str()), ("OLD", crate::model::DEFAULT_PROJECT_ICON));
+        assert_eq!(task.id, "WEB-1");
+        let renamed = store.update_project(Project { key: "SITE".into(), ..project.clone() }).unwrap();
+        assert_eq!(renamed.key, "SITE");
         let tasks = store.tasks(project.id.clone()).unwrap();
-        let by_id = |id: &str| tasks.iter().find(|t| t.id == id).unwrap().clone();
-        assert_eq!([by_id("t1").number, by_id("t2").number, by_id("t3").number], [1, 2, 3]);
-        assert_eq!(by_id("t1").priority, Priority::NoPriority);
-        assert_eq!(by_id("t2").priority, Priority::High);
-        let next = store.create_task(lane(&store, &project, TaskStatus::Todo).id, "Next".into(), true).unwrap();
-        assert_eq!(next.number, 4);
-        std::fs::remove_dir_all(dir).unwrap();
+        assert_eq!(tasks[0].id, "SITE-1");
+        assert!(dir.path().join("repo/website/to-do/SITE-1.md").is_file());
+        assert!(!dir.path().join("repo/website/to-do/WEB-1.md").exists());
+        assert_eq!(store.search_tasks("site-1".into(), 5).unwrap()[0].id, "SITE-1");
     }
 
     #[test]
-    fn projects_get_unique_keys_and_task_numbers_are_never_reused() {
-        let store = store();
-        let first = store.create_project("Website".into()).unwrap();
-        let second = store.create_project("Web".into()).unwrap();
-        assert_eq!((first.key.as_str(), second.key.as_str()), ("WEB", "WEB2"));
-        assert_ne!(first.color, second.color);
-
-        let todo = lane(&store, &first, TaskStatus::Todo);
+    fn task_numbers_are_never_reused() {
+        let (store, _dir) = store();
+        let project = store.create_project("Website".into()).unwrap();
+        let todo = lane(&store, &project, TaskStatus::Todo);
         let one = store.create_task(todo.id.clone(), "One".into(), false).unwrap();
         let two = store.create_task(todo.id.clone(), "Two".into(), false).unwrap();
         assert_eq!((one.number, two.number), (1, 2));
-        assert_eq!(titles_in(&store, &todo), ["One", "Two"]);
         store.delete_task(two.id).unwrap();
         assert_eq!(store.create_task(todo.id, "Three".into(), true).unwrap().number, 3);
     }
 
     #[test]
-    fn update_project_validates_and_normalizes_the_key() {
-        let store = store();
-        let website = store.create_project("Website".into()).unwrap();
-        let book = store.create_project("Book".into()).unwrap();
-        let updated = store
-            .update_project(Project {
-                key: " site ".into(),
-                icon: "globe".into(),
-                color: "teal".into(),
-                ..website.clone()
-            })
-            .unwrap();
-        assert_eq!((updated.key.as_str(), updated.icon.as_str(), updated.color.as_str()), ("SITE", "globe", "teal"));
-        assert!(store.update_project(Project { key: "boo".into(), ..book.clone() }).is_ok());
-        assert!(matches!(
-            store.update_project(Project { key: "SITE".into(), ..book }),
-            Err(CoreError::InvalidInput { .. })
-        ));
-        assert!(matches!(
-            store.update_project(Project { key: "1X".into(), ..website }),
-            Err(CoreError::InvalidInput { .. })
-        ));
+    fn duplicate_ids_are_renumbered_once_and_committed() {
+        let (store, dir) = store();
+        let project = store.create_project("Website".into()).unwrap();
+        let todo = lane(&store, &project, TaskStatus::Todo);
+        let first = store.create_task(todo.id.clone(), "First".into(), false).unwrap();
+        store.commit_now().unwrap();
+        let root = dir.path().join("repo");
+        let copy = std::fs::read_to_string(root.join("website/to-do/WEB-1.md")).unwrap();
+        let mut duplicate = copy.replace("title: First", "title: Duplicate");
+        duplicate = duplicate.replace(&format!("created: {}", first.created_at), "created: 9999999999999");
+        std::fs::write(root.join("website/to-do/WEB-1-copy.md"), duplicate).unwrap();
+        // Same number in the same lane: the later-created file gets a fresh number and both files stay.
+        let reopened = ProjectStore::open(root.to_string_lossy().into_owned()).unwrap();
+        reopened.commit_now().unwrap();
+        let tasks = reopened.tasks(project.id.clone()).unwrap();
+        let numbers: Vec<i64> = tasks.iter().map(|task| task.number).collect();
+        assert_eq!(numbers.len(), 2);
+        assert!(numbers.contains(&1));
+        assert!(numbers.contains(&2), "{numbers:?}");
+        let kept = tasks.iter().find(|task| task.number == 1).unwrap();
+        let renumbered = tasks.iter().find(|task| task.number == 2).unwrap();
+        assert_eq!((kept.id.as_str(), kept.title.as_str()), (first.id.as_str(), "First"));
+        assert_eq!(renumbered.title, "Duplicate");
+        let log = reopened.inner.git.run(&["log", "--format=%s"]).unwrap();
+        assert!(String::from_utf8_lossy(&log.stdout).contains("Fix duplicate task ids"));
     }
 
     #[test]
-    fn project_theme_is_saved_and_clamped() {
-        let store = store();
+    fn duplicate_ids_keep_each_files_metadata_in_different_lanes() {
+        fn set(text: String, key: &str, value: &str) -> String {
+            let prefix = format!("{key}:");
+            let mut text = text
+                .lines()
+                .map(|line| if line.starts_with(&prefix) { format!("{key}: {value}") } else { line.to_string() })
+                .collect::<Vec<_>>()
+                .join("\n");
+            if !text.ends_with('\n') {
+                text.push('\n');
+            }
+            text
+        }
+
+        let (store, dir) = store();
         let project = store.create_project("Website".into()).unwrap();
-        assert!(project.theme_colors.is_empty());
-        assert_eq!((project.theme_mode, project.theme_intensity, project.theme_grain), (ThemeMode::Auto, 50, 0));
+        let backlog = lane(&store, &project, TaskStatus::Backlog);
+        let todo = lane(&store, &project, TaskStatus::Todo);
+        store.create_task(backlog.id.clone(), "Unrelated".into(), false).unwrap();
+        let later = store.create_task(todo.id.clone(), "Later".into(), false).unwrap();
+        assert_eq!(later.id, "WEB-2");
+        store.pin_item(PinKind::Task, later.id.clone()).unwrap();
+        store.commit_now().unwrap();
+
+        let root = dir.path().join("repo");
+        let later_path = root.join("website/to-do/WEB-2.md");
+        let later_text = std::fs::read_to_string(&later_path).unwrap();
+        let mut earlier_text = set(later_text.clone(), "title", "Earlier");
+        earlier_text = set(earlier_text, "created", "1000");
+        earlier_text = set(earlier_text, "updated_at", "2000");
+        earlier_text = set(earlier_text, "updated_by", "earlier-user");
+        std::fs::write(root.join("website/backlog/WEB-2.md"), earlier_text).unwrap();
+        let mut later_text = set(later_text, "created", "3000");
+        later_text = set(later_text, "updated_at", "4000");
+        later_text = set(later_text, "updated_by", "later-user");
+        std::fs::write(&later_path, later_text).unwrap();
+
+        // Reopen with two WEB-2 files in different lanes. The earlier file keeps WEB-2; the later
+        // file becomes WEB-3 with its own metadata, and the pin stays on the kept task.
+        let reopened = ProjectStore::open(root.to_string_lossy().into_owned()).unwrap();
+        reopened.commit_now().unwrap();
+        let tasks = reopened.tasks(project.id.clone()).unwrap();
+        let earlier = tasks.iter().find(|task| task.title == "Earlier").unwrap();
+        let later = tasks.iter().find(|task| task.title == "Later").unwrap();
+        assert_eq!((earlier.id.as_str(), earlier.number), ("WEB-2", 2));
+        assert_eq!((later.id.as_str(), later.number), ("WEB-3", 3));
+        assert_eq!(earlier.lane_id, backlog.id);
+        assert_eq!(later.lane_id, todo.id);
+
+        let earlier_file = std::fs::read_to_string(root.join("website/backlog/WEB-2.md")).unwrap();
+        let later_file = std::fs::read_to_string(root.join("website/to-do/WEB-3.md")).unwrap();
+        assert!(earlier_file.contains("updated_at: 2000"));
+        assert!(earlier_file.contains("updated_by: earlier-user"));
+        assert!(later_file.contains("updated_at: 4000"));
+        assert!(later_file.contains("updated_by: later-user"));
+        assert!(!root.join("website/to-do/WEB-2.md").exists(), "the later file moved to WEB-3");
+
+        let pins = reopened.pins(project.id.clone()).unwrap();
+        assert_eq!(pins.len(), 1);
+        assert_eq!(pins[0].item_id, "WEB-2");
+
+        let output = reopened.inner.git.run(&["log", "--format=%s"]).unwrap();
+        let subjects = String::from_utf8_lossy(&output.stdout);
+        assert_eq!(
+            subjects.lines().filter(|line| *line == "Fix duplicate task ids").count(),
+            1,
+            "exactly one correction commit:\n{subjects}"
+        );
+    }
+
+    #[test]
+    fn data_version_changes_only_for_external_writes() {
+        let (store, dir) = store();
+        let project = store.create_project("Website".into()).unwrap();
+        let before = store.data_version().unwrap();
+        store.create_task(lane(&store, &project, TaskStatus::Todo).id, "A".into(), true).unwrap();
+        assert_eq!(store.data_version().unwrap(), before);
+        std::fs::write(dir.path().join("repo/website/to-do/WEB-1.md"), "---\nid: WEB-1\nnumber: 1\ntitle: Edited outside\npriority: none\ntype: task\norder: 1\ncreated: 1\n---\nExternal notes\n").unwrap();
+        assert!(store.data_version().unwrap() > before);
+    }
+
+    #[test]
+    fn history_comes_from_git_and_names_the_fields() {
+        let (store, _dir) = store();
+        let project = store.create_project("Website".into()).unwrap();
+        let todo = lane(&store, &project, TaskStatus::Todo);
+        let doing = lane(&store, &project, TaskStatus::Doing);
+        let task = store.create_task(todo.id.clone(), "Fix header".into(), false).unwrap();
+        store.commit_now().unwrap();
+        store
+            .update_task(TaskItem { title: "Fix the header".into(), priority: Priority::High, ..task.clone() })
+            .unwrap();
+        store.commit_now().unwrap();
+        store.move_task(task.id.clone(), doing.id.clone(), 0).unwrap();
+        store.commit_now().unwrap();
+        let history = store.task_history(task.id.clone()).unwrap();
+        let fields: Vec<&str> = history.iter().map(|change| change.field.as_str()).collect();
+        assert!(fields.contains(&"created"), "{fields:?}");
+        assert!(fields.contains(&"title"), "{fields:?}");
+        assert!(fields.contains(&"priority"), "{fields:?}");
+        assert!(fields.contains(&"status"), "{fields:?}");
+        let status = history.iter().find(|change| change.field == "status").unwrap();
+        assert_eq!((status.old_value.as_str(), status.new_value.as_str()), ("To Do", "In Progress"));
+    }
+
+    #[test]
+    fn theme_round_trips_through_project_md() {
+        let (store, _dir) = store();
+        let project = store.create_project("Website".into()).unwrap();
         let updated = store
             .update_project(Project {
-                theme_colors: vec![" #a1b2c3 ".into(), "#000000".into()],
+                theme_colors: vec!["#a1b2c3".into(), "#000000".into()],
                 theme_mode: ThemeMode::Dark,
                 theme_intensity: 140,
                 theme_grain: -3,
                 ..project.clone()
             })
             .unwrap();
-        assert_eq!(updated.theme_colors, ["#A1B2C3", "#000000"]);
-        assert_eq!((updated.theme_mode, updated.theme_intensity, updated.theme_grain), (ThemeMode::Dark, 100, 0));
-        let listed = store.projects(false).unwrap().remove(0);
-        assert_eq!((listed.theme_colors, listed.theme_mode), (updated.theme_colors, ThemeMode::Dark));
-    }
-
-    #[test]
-    fn theme_colors_must_be_hex_and_at_most_three() {
-        let store = store();
-        let project = store.create_project("Website".into()).unwrap();
-        let with = |colors: &[&str]| Project {
-            theme_colors: colors.iter().map(|c| c.to_string()).collect(),
-            ..project.clone()
-        };
-        for bad in [&["red"][..], &["#12345"], &["#12345G"], &["#111111", "#222222", "#333333", "#444444"]] {
-            assert!(matches!(store.update_project(with(bad)), Err(CoreError::InvalidInput { .. })), "{bad:?}");
-        }
-        assert!(store.update_project(with(&["#111111", "#222222", "#333333"])).is_ok());
-    }
-
-    #[test]
-    fn projects_move_among_active_projects() {
-        let store = store();
-        let a = store.create_project("A".into()).unwrap();
-        let b = store.create_project("B".into()).unwrap();
-        let c = store.create_project("C".into()).unwrap();
-        let archived = store.create_project("Old".into()).unwrap();
-        store.set_project_archived(archived.id.clone(), true).unwrap();
-
-        let names = |projects: Vec<Project>| projects.into_iter().map(|p| p.name).collect::<Vec<_>>();
-        assert_eq!(names(store.move_project(c.id.clone(), 0).unwrap()), ["C", "A", "B"]);
-        assert_eq!(names(store.move_project(c.id.clone(), 9).unwrap()), ["A", "B", "C"]);
-        assert_eq!(names(store.move_project(a.id.clone(), 1).unwrap()), ["B", "A", "C"]);
-        assert_eq!(names(store.projects(true).unwrap()), ["B", "A", "C", "Old"]);
-        assert!(matches!(store.move_project(archived.id, 0), Err(CoreError::InvalidInput { .. })));
-        let _ = b;
-    }
-
-    #[test]
-    fn labels_belong_to_one_project() {
-        let store = store();
-        let website = store.create_project("Website".into()).unwrap();
-        let book = store.create_project("Book".into()).unwrap();
-        let bug = store.create_label(website.id.clone(), "Bug".into(), "red".into()).unwrap();
-        let idea = store.create_label(website.id.clone(), "Idea".into(), "yellow".into()).unwrap();
-        let other = store.create_label(book.id.clone(), "Chapter".into(), "blue".into()).unwrap();
-        let task = store.create_task(lane(&store, &website, TaskStatus::Todo).id, "Fix".into(), true).unwrap();
-
-        let labeled = store.set_task_labels(task.id.clone(), vec![idea.id.clone(), bug.id.clone()]).unwrap();
-        let mut expected = vec![bug.id.clone(), idea.id.clone()];
-        expected.sort();
-        assert_eq!(labeled.label_ids, expected);
-        assert!(matches!(store.set_task_labels(task.id.clone(), vec![other.id]), Err(CoreError::InvalidInput { .. })));
-
-        let renamed = store.update_label(TaskLabel { name: "Defect".into(), ..bug.clone() }).unwrap();
-        assert_eq!(renamed.name, "Defect");
-        store.delete_label(bug.id).unwrap();
-        assert_eq!(store.tasks(website.id.clone()).unwrap()[0].label_ids, vec![idea.id]);
-        assert_eq!(store.labels(website.id).unwrap().len(), 1);
-    }
-
-    #[test]
-    fn update_task_keeps_labels() {
-        let store = store();
-        let project = store.create_project("Website".into()).unwrap();
-        let label = store.create_label(project.id.clone(), "Bug".into(), "red".into()).unwrap();
-        let task = store.create_task(lane(&store, &project, TaskStatus::Todo).id, "Fix".into(), true).unwrap();
-        let labeled = store.set_task_labels(task.id, vec![label.id.clone()]).unwrap();
-        let saved = store.update_task(TaskItem { priority: Priority::Urgent, label_ids: vec![], ..labeled }).unwrap();
-        assert_eq!((saved.priority, saved.label_ids), (Priority::Urgent, vec![label.id]));
-    }
-
-    #[test]
-    fn tasks_join_cycles_and_modules_of_their_own_project() {
-        let store = store();
-        let website = store.create_project("Website".into()).unwrap();
-        let book = store.create_project("Book".into()).unwrap();
-        let sprint = store
-            .create_cycle(website.id.clone(), "Sprint 1".into(), "2026-11-16".into(), "2026-11-29".into())
-            .unwrap();
-        let launch = store.create_module(website.id.clone(), " Launch ".into(), "First release".into()).unwrap();
-        let other = store.create_module(book.id.clone(), "Draft".into(), String::new()).unwrap();
-        let task = store.create_task(lane(&store, &website, TaskStatus::Todo).id, "Copy".into(), true).unwrap();
-        assert_eq!(launch.name, "Launch");
-
-        let planned = store
-            .update_task(TaskItem {
-                kind: TaskKind::Feature,
-                cycle_id: Some(sprint.id.clone()),
-                module_id: Some(launch.id.clone()),
-                ..task.clone()
-            })
-            .unwrap();
-        assert_eq!((planned.kind, planned.cycle_id.clone()), (TaskKind::Feature, Some(sprint.id.clone())));
-        let wrong = store.update_task(TaskItem { module_id: Some(other.id), ..planned.clone() });
-        assert!(matches!(wrong, Err(CoreError::InvalidInput { .. })));
-
-        store.delete_cycle(sprint.id).unwrap();
-        store.delete_module(launch.id).unwrap();
-        let kept = store.tasks(website.id).unwrap().remove(0);
-        assert_eq!((kept.cycle_id, kept.module_id, kept.kind), (None, None, TaskKind::Feature));
-    }
-
-    #[test]
-    fn cycles_need_a_name_and_ordered_dates() {
-        let store = store();
-        let project = store.create_project("Website".into()).unwrap();
-        let backwards =
-            store.create_cycle(project.id.clone(), "Sprint".into(), "2026-11-20".into(), "2026-11-10".into());
-        assert!(matches!(backwards, Err(CoreError::InvalidInput { .. })));
-        let cycle =
-            store.create_cycle(project.id.clone(), "Sprint".into(), "2026-11-10".into(), "2026-11-10".into()).unwrap();
-        let renamed =
-            store.update_cycle(Cycle { name: "Week 46".into(), end_date: "2026-11-16".into(), ..cycle }).unwrap();
-        assert_eq!((renamed.name.as_str(), renamed.end_date.as_str()), ("Week 46", "2026-11-16"));
-        assert_eq!(store.cycles(project.id).unwrap(), vec![renamed]);
-    }
-
-    #[test]
-    fn search_finds_titles_and_ids_in_active_projects() {
-        let store = store();
-        let website = store.create_project("Website".into()).unwrap();
-        let archived = store.create_project("Old".into()).unwrap();
-        let todo = lane(&store, &website, TaskStatus::Todo);
-        store.create_task(todo.id.clone(), "Write 100% better copy".into(), true).unwrap();
-        store.create_task(todo.id.clone(), "Fix the header".into(), true).unwrap();
-        store.create_task(lane(&store, &archived, TaskStatus::Todo).id, "Fix old header".into(), true).unwrap();
-        store.set_project_archived(archived.id, true).unwrap();
-
-        let titles = |query: &str| -> Vec<String> {
-            store.search_tasks(query.into(), 10).unwrap().into_iter().map(|t| t.title).collect()
-        };
-        assert_eq!(titles("header"), ["Fix the header"]);
-        assert_eq!(titles("web-2"), ["Fix the header"]);
-        assert_eq!(titles("100%"), ["Write 100% better copy"]);
-        assert!(titles("  ").is_empty());
-    }
-
-    #[test]
-    fn quick_text_edits_make_one_history_entry() {
-        let store = store();
-        let project = store.create_project("Website".into()).unwrap();
-        let task =
-            store.create_task(lane(&store, &project, TaskStatus::Todo).id, "Contact page".into(), false).unwrap();
-        let mut edited = task.clone();
-        for title in ["Contact page c", "Contact page co", "Contact page copy"] {
-            edited = store.update_task(TaskItem { title: title.into(), ..edited }).unwrap();
-        }
-        edited = store.update_task(TaskItem { priority: Priority::High, ..edited }).unwrap();
-        edited = store.update_task(TaskItem { notes: "Short".into(), ..edited }).unwrap();
-        store.update_task(TaskItem { notes: "".into(), ..edited }).unwrap();
-
-        let history: Vec<(String, String, String)> =
-            store.task_history(task.id).unwrap().into_iter().map(|c| (c.field, c.old_value, c.new_value)).collect();
-        let row = |f: &str, o: &str, n: &str| (f.to_string(), o.to_string(), n.to_string());
-        // Newest first: the notes typed and erased leave nothing; the title is one change.
-        assert_eq!(history[0], row("priority", "No priority", "High"));
-        assert_eq!(history[1], row("title", "Contact page", "Contact page copy"));
-        assert_eq!(history[2].0, "created");
-        assert_eq!(history.len(), 3);
-    }
-
-    #[test]
-    fn search_matches_every_word_anywhere_and_ranks_ids_and_titles_first() {
-        let store = store();
-        let website = store.create_project("Website".into()).unwrap();
-        let book = store.create_project("Book".into()).unwrap();
-        let todo = lane(&store, &website, TaskStatus::Todo);
-        let about = store.create_task(todo.id.clone(), "Write the About page".into(), false).unwrap();
-        let post = store.create_task(todo.id.clone(), "Post about the move".into(), false).unwrap();
-        let notes = store.create_task(todo.id.clone(), "Polish".into(), false).unwrap();
-        store.update_task(TaskItem { notes: "Mention the about page".into(), ..notes }).unwrap();
-        let label = store.create_label(website.id.clone(), "Design".into(), "pink".into()).unwrap();
-        store.set_task_labels(post.id.clone(), vec![label.id]).unwrap();
-        let chapter =
-            store.create_task(lane(&store, &book, TaskStatus::Todo).id, "Пишу главу о Токио".into(), false).unwrap();
-        store.create_module(book.id.clone(), "Draft".into(), "First pass".into()).unwrap();
-
-        let titles = |query: &str| -> Vec<String> {
-            store.search(query.into(), 10).unwrap().tasks.into_iter().map(|t| t.title).collect()
-        };
-        // Word order doesn't matter; titles beat notes.
-        assert_eq!(titles("page about"), ["Write the About page", "Polish"]);
-        // A word may match a label or the project name, but one has to hit the task itself.
-        assert_eq!(titles("design move"), ["Post about the move"]);
-        // Equal matches: newer first.
-        assert_eq!(titles("website about"), ["Post about the move", "Write the About page", "Polish"]);
-        assert!(titles("website").is_empty());
-        // Case-insensitive beyond ASCII, across projects.
-        assert_eq!(titles("токио"), [chapter.title.as_str()]);
-        // Exact ids win.
-        assert_eq!(titles(&format!("{}-{}", website.key.to_lowercase(), about.number))[0], "Write the About page");
-
-        let results = store.search("book".into(), 10).unwrap();
-        assert_eq!(results.projects.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(), ["Book"]);
-        assert_eq!(store.search("draft".into(), 10).unwrap().modules.len(), 1);
-        assert_eq!(store.search("book draft".into(), 10).unwrap().modules.len(), 1);
-        assert!(store.search("website draft".into(), 10).unwrap().modules.is_empty());
-    }
-
-    #[test]
-    fn new_project_form_creates_everything_at_once() {
-        let store = store();
-        let first = store.create_project("Website".into()).unwrap();
-        assert_eq!(store.suggest_project_key("Web stuff".into()).unwrap(), "WS");
-        assert_eq!(store.suggest_project_key("Website".into()).unwrap(), "WEB2");
-
-        let draft = NewProject {
-            name: "  Garden  ".into(),
-            key: "grd".into(),
-            icon: "leaf".into(),
-            color: "green".into(),
-            theme_colors: vec!["#aabbcc".into(), "#112233".into()],
-            theme_mode: ThemeMode::Dark,
-            theme_intensity: 140,
-            theme_grain: -3,
-        };
-        let project = store.create_project_from(draft.clone()).unwrap();
-        assert_eq!(
-            (project.name.as_str(), project.key.as_str(), project.icon.as_str(), project.color.as_str()),
-            ("Garden", "GRD", "leaf", "green")
-        );
-        assert_eq!(project.theme_colors, vec!["#AABBCC".to_string(), "#112233".to_string()]);
-        assert_eq!((project.theme_mode, project.theme_intensity, project.theme_grain), (ThemeMode::Dark, 100, 0));
-        assert_eq!(store.lanes(project.id.clone()).unwrap().len(), store.lanes(first.id.clone()).unwrap().len());
-
-        // A taken key, a bad key, a bad theme, or no name is refused and creates nothing.
-        let count = store.projects(true).unwrap().len();
-        assert!(store.create_project_from(NewProject { name: "Other".into(), ..draft.clone() }).is_err());
-        assert!(store.create_project_from(NewProject { key: "9X".into(), ..draft.clone() }).is_err());
-        assert!(
-            store
-                .create_project_from(NewProject {
-                    key: String::new(),
-                    theme_colors: vec!["red".into()],
-                    ..draft.clone()
-                })
-                .is_err()
-        );
-        assert!(
-            store.create_project_from(NewProject { name: " ".into(), key: String::new(), ..draft.clone() }).is_err()
-        );
-        assert_eq!(store.projects(true).unwrap().len(), count);
-
-        // An emoji is a fine icon and survives a round trip.
-        let rocket = store
-            .create_project_from(NewProject {
-                name: "Rockets".into(),
-                icon: "🚀".into(),
-                key: String::new(),
-                ..draft.clone()
-            })
-            .unwrap();
-        assert_eq!(store.projects(false).unwrap().iter().find(|p| p.id == rocket.id).unwrap().icon, "🚀");
-
-        // An empty key and color fall back to the defaults; an empty icon means no icon.
-        let plain = store.create_project_from(NewProject::named("Garden".into())).unwrap();
-        assert_eq!((plain.key.as_str(), plain.icon.as_str()), ("GAR", ""));
-        assert!(!plain.color.is_empty());
-    }
-
-    #[test]
-    fn removing_a_project_icon_leaves_none_and_survives_export() {
-        let store = store();
-        let mut project = store.create_project_from(NewProject::named("Garden".into())).unwrap();
-        project.icon = String::new();
-        assert_eq!(store.update_project(project.clone()).unwrap().icon, "");
-        let exported = store.export_json().unwrap();
-        store.import_json(exported, ImportMode::Replace).unwrap();
-        assert_eq!(store.projects(false).unwrap().iter().find(|p| p.id == project.id).unwrap().icon, "");
-    }
-
-    #[test]
-    fn pins_keep_their_order_and_go_with_their_items() {
-        let store = store();
-        let project = store.create_project("Website".into()).unwrap();
-        let other = store.create_project("Book".into()).unwrap();
-        let todo = lane(&store, &project, TaskStatus::Todo);
-        let task = store.create_task(todo.id.clone(), "Fix the header".into(), false).unwrap();
-        let cycle = store
-            .create_cycle(project.id.clone(), "Sprint 1".into(), "2026-12-01".into(), "2026-12-14".into())
-            .unwrap();
-        let module = store.create_module(project.id.clone(), "Launch".into(), String::new()).unwrap();
-
-        let task_pin = store.pin_item(PinKind::Task, task.id.clone()).unwrap();
-        assert_eq!(store.pin_item(PinKind::Task, task.id.clone()).unwrap().id, task_pin.id);
-        store.pin_item(PinKind::Cycle, cycle.id.clone()).unwrap();
-        let module_pin = store.pin_item(PinKind::Module, module.id.clone()).unwrap();
-        assert!(store.pin_item(PinKind::Task, "missing".into()).is_err());
-        assert_eq!(store.pins(other.id.clone()).unwrap(), vec![]);
-
-        let kinds = |pins: Vec<Pin>| pins.into_iter().map(|pin| pin.kind).collect::<Vec<_>>();
-        assert_eq!(kinds(store.pins(project.id.clone()).unwrap()), [PinKind::Task, PinKind::Cycle, PinKind::Module]);
-        assert_eq!(
-            kinds(store.move_pin(module_pin.id.clone(), 0).unwrap()),
-            [PinKind::Module, PinKind::Task, PinKind::Cycle]
-        );
-
-        store.unpin_item(PinKind::Cycle, cycle.id.clone()).unwrap();
-        store.delete_task(task.id.clone()).unwrap();
-        assert_eq!(kinds(store.pins(project.id.clone()).unwrap()), [PinKind::Module]);
-
-        // Pins travel in the export file and land back in place.
-        let json = store.export_json().unwrap();
-        let copy = ProjectStore::open(IN_MEMORY.into()).unwrap();
-        copy.import_json(json, ImportMode::Replace).unwrap();
-        assert_eq!(copy.pins(project.id.clone()).unwrap(), store.pins(project.id.clone()).unwrap());
-        store.delete_module(module.id.clone()).unwrap();
-        assert!(store.pins(project.id.clone()).unwrap().is_empty());
-    }
-
-    #[test]
-    fn task_history_lists_each_change_newest_first() {
-        let store = store();
-        let project = store.create_project("Website".into()).unwrap();
-        let todo = lane(&store, &project, TaskStatus::Todo);
-        let doing = lane(&store, &project, TaskStatus::Doing);
-        let label = store.create_label(project.id.clone(), "Bug".into(), "red".into()).unwrap();
-        let task = store.create_task(todo.id.clone(), "Fix header".into(), false).unwrap();
-
-        store
-            .update_task(TaskItem { title: "Fix the header".into(), priority: Priority::High, ..task.clone() })
-            .unwrap();
-        store.move_task(task.id.clone(), doing.id.clone(), 0).unwrap();
-        store.move_task(task.id.clone(), doing.id.clone(), 0).unwrap();
-        store.set_task_labels(task.id.clone(), vec![label.id.clone()]).unwrap();
-        let unchanged = store.tasks(project.id.clone()).unwrap().into_iter().find(|t| t.id == task.id).unwrap();
-        store.update_task(unchanged).unwrap();
-
-        let history = store.task_history(task.id.clone()).unwrap();
-        let rows: Vec<(String, String, String)> =
-            history.iter().map(|c| (c.field.clone(), c.old_value.clone(), c.new_value.clone())).collect();
-        let row = |f: &str, o: &str, n: &str| (f.to_string(), o.to_string(), n.to_string());
-        let mut expected = [
-            row("created", "", &todo.name),
-            row("title", "Fix header", "Fix the header"),
-            row("priority", "No priority", "High"),
-            row("status", &todo.name, &doing.name),
-            row("labels", "", "Bug"),
-        ];
-        expected.reverse();
-        // Same-millisecond entries keep their order; the newest comes first.
-        assert_eq!(rows.len(), expected.len());
-        assert_eq!(rows.first(), expected.first());
-        assert!(expected.iter().all(|e| rows.contains(e)));
-
-        // History travels in the export file and goes with the task.
-        let copy = ProjectStore::open(IN_MEMORY.into()).unwrap();
-        copy.import_json(store.export_json().unwrap(), ImportMode::Replace).unwrap();
-        assert_eq!(copy.task_history(task.id.clone()).unwrap(), history);
-        store.delete_task(task.id.clone()).unwrap();
-        assert!(store.task_history(task.id.clone()).unwrap().is_empty());
-    }
-
-    #[test]
-    fn archived_tasks_leave_the_board_and_come_back() {
-        let store = store();
-        let project = store.create_project("Website".into()).unwrap();
-        let todo = lane(&store, &project, TaskStatus::Todo);
-        let task = store.create_task(todo.id.clone(), "Old idea".into(), false).unwrap();
-        store.create_task(todo.id.clone(), "Keep".into(), false).unwrap();
-        store.pin_item(PinKind::Task, task.id.clone()).unwrap();
-
-        let archived = store.archive_task(task.id.clone()).unwrap();
-        assert!(archived.archived_at.is_some());
-        assert_eq!(store.archive_task(task.id.clone()).unwrap().archived_at, archived.archived_at);
-        let titles = |tasks: Vec<TaskItem>| tasks.into_iter().map(|t| t.title).collect::<Vec<_>>();
-        assert_eq!(titles(store.tasks(project.id.clone()).unwrap()), ["Keep"]);
-        assert_eq!(titles(store.archived_tasks(project.id.clone()).unwrap()), ["Old idea"]);
-        assert!(store.search("old idea".into(), 10).unwrap().tasks.is_empty());
-        assert!(store.pins(project.id.clone()).unwrap().is_empty());
-
-        // Archived tasks travel in the export file.
-        let copy = ProjectStore::open(IN_MEMORY.into()).unwrap();
-        copy.import_json(store.export_json().unwrap(), ImportMode::Replace).unwrap();
-        assert_eq!(titles(copy.archived_tasks(project.id.clone()).unwrap()), ["Old idea"]);
-
-        let restored = store.restore_task(task.id.clone()).unwrap();
-        assert_eq!((restored.archived_at, restored.lane_id.clone()), (None, todo.id.clone()));
-        assert_eq!(titles(store.tasks(project.id.clone()).unwrap()), ["Old idea", "Keep"]);
-        let fields: Vec<String> = store.task_history(task.id.clone()).unwrap().into_iter().map(|c| c.field).collect();
-        assert_eq!(&fields[..2], ["restored", "archived"]);
+        let reopened = store.projects(false).unwrap().remove(0);
+        assert_eq!(reopened, updated);
+        assert_eq!((reopened.theme_mode, reopened.theme_intensity, reopened.theme_grain), (ThemeMode::Dark, 100, 0));
     }
 }

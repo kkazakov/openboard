@@ -1,21 +1,25 @@
-use std::collections::HashSet;
+//! JSON export and import. The file format stays `openboard` version 8 and still reads older files
+//! and files written under the app's previous name. Export walks the loaded workspace; import builds
+//! a whole new workspace, validates it, and only then swaps it in, so a bad file changes nothing.
 
-use rusqlite::Connection;
+use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
+
 use serde::{Deserialize, Serialize};
 
-use crate::db;
 use crate::error::CoreError;
 use crate::model::{
-    Cycle, DEFAULT_PROJECT_ICON, Lane, Module, PROJECT_COLORS, Pin, Project, TaskChange, TaskItem, TaskLabel,
-    normalized_key, normalized_theme_colors, required_text, suggested_key, validate_cycle_dates, validate_date,
+    Cycle, DEFAULT_PROJECT_ICON, Lane, Module, PROJECT_COLORS, Pin, PinKind, Priority, Project, TaskChange, TaskItem,
+    TaskKind, TaskLabel, TaskStatus, normalized_key, normalized_theme_colors, required_text, suggested_key,
+    validate_cycle_dates, validate_date,
 };
+use crate::repository::{Workspace, default_lanes, lane_folder, now_millis, slugify};
 
 const FORMAT: &str = "openboard";
 /// Version 2 added lanes, version 3 project keys, task numbers, labels, and five priorities,
 /// version 4 task types, cycles, and modules, version 5 project themes, version 6 sidebar pins, version 7 task history, version 8 archived tasks.
-/// Older files still import:
-/// tasks land in lanes by status and get keys and numbers on the way in, and projects get the
-/// default theme.
+/// Older files still import: tasks land in lanes by status and get keys and numbers on the way in,
+/// and projects get the default theme.
 const VERSION: u32 = 8;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
@@ -53,55 +57,71 @@ struct ExportFile {
     history: Vec<TaskChange>,
 }
 
-pub(crate) fn export(connection: &Connection) -> Result<String, CoreError> {
-    export_projects(connection, None)
+pub(crate) fn export(
+    workspace: &Workspace,
+    history: impl Fn(&TaskItem) -> Vec<TaskChange>,
+) -> Result<String, CoreError> {
+    export_projects(workspace, None, history)
 }
 
 /// Writes the same file shape with only `project_id` in it, so it imports like any other export.
-pub(crate) fn export_project(connection: &Connection, project_id: &str) -> Result<String, CoreError> {
-    db::project(connection, project_id)?;
-    export_projects(connection, Some(project_id))
+pub(crate) fn export_project(
+    workspace: &Workspace,
+    project_id: &str,
+    history: impl Fn(&TaskItem) -> Vec<TaskChange>,
+) -> Result<String, CoreError> {
+    workspace.project(project_id)?;
+    export_projects(workspace, Some(project_id), history)
 }
 
-fn export_projects(connection: &Connection, only: Option<&str>) -> Result<String, CoreError> {
+fn export_projects(
+    workspace: &Workspace,
+    only: Option<&str>,
+    history: impl Fn(&TaskItem) -> Vec<TaskChange>,
+) -> Result<String, CoreError> {
     let keep = |id: &str| only.is_none_or(|only| only == id);
+    let tasks: Vec<TaskItem> = workspace.tasks.iter().filter(|task| keep(&task.project_id)).cloned().collect();
     let file = ExportFile {
         format: FORMAT.into(),
         version: VERSION,
-        exported_at: db::now_millis(),
-        projects: db::projects(connection, true)?.into_iter().filter(|p| keep(&p.id)).collect(),
-        lanes: db::all_lanes(connection)?.into_iter().filter(|l| keep(&l.project_id)).collect(),
-        labels: db::all_labels(connection)?.into_iter().filter(|l| keep(&l.project_id)).collect(),
-        cycles: db::cycles(connection, only)?,
-        modules: db::modules(connection, only)?,
-        tasks: db::all_tasks(connection)?.into_iter().filter(|t| keep(&t.project_id)).collect(),
-        pins: db::pins(connection, only)?,
-        history: {
-            let tasks: HashSet<String> =
-                db::all_tasks(connection)?.into_iter().filter(|t| keep(&t.project_id)).map(|t| t.id).collect();
-            db::task_changes(connection, None)?.into_iter().filter(|c| tasks.contains(&c.task_id)).collect()
-        },
+        exported_at: now_millis(),
+        projects: workspace.projects.iter().filter(|project| keep(&project.id)).cloned().collect(),
+        lanes: workspace.lanes.iter().filter(|lane| keep(&lane.project_id)).cloned().collect(),
+        labels: workspace.labels.iter().filter(|label| keep(&label.project_id)).cloned().collect(),
+        cycles: workspace.cycles.iter().filter(|cycle| keep(&cycle.project_id)).cloned().collect(),
+        modules: workspace.modules.iter().filter(|module| keep(&module.project_id)).cloned().collect(),
+        history: tasks.iter().flat_map(history).collect(),
+        tasks,
+        pins: workspace.pins.iter().filter(|pin| keep(&pin.project_id)).cloned().collect(),
     };
     serde_json::to_string_pretty(&file).map_err(|error| CoreError::Storage { message: error.to_string() })
 }
 
-pub(crate) fn import(connection: &mut Connection, json: &str, mode: ImportMode) -> Result<ImportSummary, CoreError> {
+pub(crate) fn import(workspace: &mut Workspace, json: &str, mode: ImportMode) -> Result<ImportSummary, CoreError> {
     let file: ExportFile = serde_json::from_str(json)
         .map_err(|error| CoreError::import(format!("This is not an OpenBoard export file ({error}).")))?;
     validate(&file)?;
 
-    let transaction = connection.transaction()?;
-    if mode == ImportMode::Replace {
-        transaction.execute_batch(
-            "DELETE FROM task_change; DELETE FROM pin; DELETE FROM task; DELETE FROM label; DELETE FROM cycle; DELETE FROM module; \
-             DELETE FROM lane; DELETE FROM project;",
-        )?;
-    }
+    // Build into a copy. Replace keeps the old file locations so `save` can remove their files.
+    let mut target = if mode == ImportMode::Replace {
+        Workspace {
+            folders: workspace.folders.clone(),
+            project_paths: workspace.project_paths.clone(),
+            task_paths: workspace.task_paths.clone(),
+            task_files: workspace.task_files.clone(),
+            ..Workspace::default()
+        }
+    } else {
+        workspace.clone()
+    };
+
+    let mut lane_map: HashMap<(String, String), String> = HashMap::new();
+    let mut project_keys: HashMap<String, String> = HashMap::new();
     for (index, project) in file.projects.iter().enumerate() {
         let wanted = normalized_key(&project.key).unwrap_or_else(|_| suggested_key(&project.name));
+        let key = if mode == ImportMode::Replace { wanted } else { target.unique_key(&wanted, &project.id) };
         let placed = Project {
-            key: db::unique_key(&transaction, &wanted, &project.id)?,
-            // Version 8 files can mean no icon by an empty one; older ones never left it empty on purpose.
+            key: key.clone(),
             icon: if file.version >= 8 {
                 project.icon.trim().to_string()
             } else {
@@ -114,141 +134,274 @@ pub(crate) fn import(connection: &mut Connection, json: &str, mode: ImportMode) 
             theme_grain: project.theme_grain.clamp(0, 100),
             ..project.clone()
         };
-        db::upsert_project(&transaction, &placed)?;
-    }
-    for lane in &file.lanes {
-        if !db::project_exists(&transaction, &lane.project_id)? {
-            return Err(CoreError::import(format!(
-                "Lane '{}' belongs to a project that is not in the file.",
-                lane.name
-            )));
+        project_keys.insert(project.id.clone(), key);
+        target.project_meta.insert(
+            project.id.clone(),
+            crate::repository::TaskMeta { updated_at: placed.created_at, updated_by: String::new() },
+        );
+        if let Some(existing) = target.projects.iter_mut().find(|other| other.id == placed.id) {
+            *existing = placed;
+        } else {
+            target.projects.push(placed);
         }
-        db::upsert_lane(&transaction, lane)?;
     }
+    target.projects.sort_by(|a, b| a.sort_order.cmp(&b.sort_order).then_with(|| a.created_at.cmp(&b.created_at)));
+
+    // Lanes: every project gets its imported lanes, or the four defaults. The folder is the lane
+    // authority, so ids become stable slugs even when the file carries UUIDs.
+    for project in &file.projects {
+        let existing: Vec<Lane> = target.lanes.iter().filter(|lane| lane.project_id == project.id).cloned().collect();
+        let imported: Vec<&Lane> = file.lanes.iter().filter(|lane| lane.project_id == project.id).collect();
+        if imported.is_empty() {
+            target.lanes.retain(|lane| lane.project_id != project.id);
+            target.lanes.extend(default_lanes(&project.id));
+            let defaults = default_lanes(&project.id);
+            for lane in defaults {
+                lane_map.insert((project.id.clone(), lane.id.clone()), lane.id);
+            }
+            continue;
+        }
+        let mut taken: HashSet<String> = existing.iter().map(|lane| lane_folder(&lane.id).to_string()).collect();
+        for lane in imported {
+            let name =
+                if lane.status == TaskStatus::Backlog { "Backlog".to_string() } else { lane.name.trim().to_string() };
+            let mut slug = slugify(&name);
+            if lane.status == TaskStatus::Todo && name.eq_ignore_ascii_case("To Do") {
+                slug = "to-do".into();
+            } else if lane.status == TaskStatus::Doing && name.eq_ignore_ascii_case("In Progress") {
+                slug = "in-progress".into();
+            } else if lane.status == TaskStatus::Done && name.eq_ignore_ascii_case("Done") {
+                slug = "done".into();
+            }
+            if lane.status == TaskStatus::Backlog {
+                slug = "backlog".into();
+            }
+            // Match an existing lane by its id, by the same name and status, or (for the backlog) the
+            // project's backlog, so a merge never creates a second lane of the same kind.
+            let matched = existing
+                .iter()
+                .find(|other| other.id == lane.id)
+                .or_else(|| {
+                    existing.iter().find(|other| other.status == lane.status && other.name.eq_ignore_ascii_case(&name))
+                })
+                .or_else(|| {
+                    if lane.status == TaskStatus::Backlog {
+                        existing.iter().find(|other| other.status == TaskStatus::Backlog)
+                    } else {
+                        None
+                    }
+                })
+                .map(|other| other.id.clone());
+            let id = match matched {
+                Some(id) => id,
+                None => {
+                    let mut candidate = slug.clone();
+                    for suffix in 2.. {
+                        if !taken.contains(&candidate) {
+                            break;
+                        }
+                        candidate = format!("{slug}-{suffix}");
+                    }
+                    taken.insert(candidate.clone());
+                    format!("{}/{}", project.id, candidate)
+                }
+            };
+            lane_map.insert((project.id.clone(), lane.id.clone()), id.clone());
+            let placed =
+                Lane { id, project_id: project.id.clone(), name, status: lane.status, sort_order: lane.sort_order };
+            if let Some(existing) =
+                target.lanes.iter_mut().find(|other| other.id == placed.id && other.project_id == project.id)
+            {
+                *existing = placed;
+            } else {
+                target.lanes.push(placed);
+            }
+        }
+        // Ensure a backlog exists even if the file forgot it.
+        if !target.lanes.iter().any(|lane| lane.project_id == project.id && lane.status == TaskStatus::Backlog) {
+            let mut lane = default_lanes(&project.id).remove(0);
+            lane.sort_order = -1;
+            target.lanes.push(lane);
+        }
+    }
+
     for label in &file.labels {
-        if !db::project_exists(&transaction, &label.project_id)? {
+        if !project_keys.contains_key(&label.project_id) {
             return Err(CoreError::import(format!(
                 "Label '{}' belongs to a project that is not in the file.",
                 label.name
             )));
         }
-        db::upsert_label(&transaction, label)?;
+        let placed = TaskLabel { project_id: label.project_id.clone(), ..label.clone() };
+        if let Some(existing) = target.labels.iter_mut().find(|other| other.id == placed.id) {
+            *existing = placed;
+        } else {
+            target.labels.push(placed);
+        }
     }
     for cycle in &file.cycles {
-        if !db::project_exists(&transaction, &cycle.project_id)? {
+        if !project_keys.contains_key(&cycle.project_id) {
             return Err(CoreError::import(format!(
                 "Cycle '{}' belongs to a project that is not in the file.",
                 cycle.name
             )));
         }
-        db::upsert_cycle(&transaction, cycle)?;
+        if let Some(existing) = target.cycles.iter_mut().find(|other| other.id == cycle.id) {
+            *existing = cycle.clone();
+        } else {
+            target.cycles.push(cycle.clone());
+        }
     }
     for module in &file.modules {
-        if !db::project_exists(&transaction, &module.project_id)? {
+        if !project_keys.contains_key(&module.project_id) {
             return Err(CoreError::import(format!(
                 "Module '{}' belongs to a project that is not in the file.",
                 module.name
             )));
         }
-        db::upsert_module(&transaction, module)?;
+        if let Some(existing) = target.modules.iter_mut().find(|other| other.id == module.id) {
+            *existing = module.clone();
+        } else {
+            target.modules.push(module.clone());
+        }
     }
+
+    // Tasks: assign visible ids from the (possibly new) key and a free number; map legacy ids for pins.
+    let mut task_id_map: HashMap<String, String> = HashMap::new();
+    let mut used_numbers: HashSet<(String, i64)> =
+        target.tasks.iter().map(|task| (task.project_id.clone(), task.number)).collect();
+    let mut sorted_tasks: Vec<&TaskItem> = file.tasks.iter().collect();
+    sorted_tasks.sort_by_key(|task| (task.project_id.clone(), task.number, task.created_at));
+    for task in sorted_tasks {
+        let Some(key) = project_keys.get(&task.project_id) else {
+            return Err(CoreError::import(format!(
+                "Task '{}' belongs to a project that is not in the file or the store.",
+                task.title
+            )));
+        };
+        let lane_id = lane_map
+            .get(&(task.project_id.clone(), task.lane_id.clone()))
+            .cloned()
+            .or_else(|| {
+                let lanes: Vec<Lane> =
+                    target.lanes.iter().filter(|lane| lane.project_id == task.project_id).cloned().collect();
+                lanes
+                    .iter()
+                    .find(|lane| lane.status == task.status)
+                    .or_else(|| lanes.first())
+                    .map(|lane| lane.id.clone())
+            })
+            .ok_or_else(|| CoreError::import(format!("Task '{}' has no lane.", task.title)))?;
+        let lane = target.lane(&lane_id)?.clone();
+        let mut number = if task.number > 0 { task.number } else { 1 };
+        while used_numbers.contains(&(task.project_id.clone(), number)) {
+            number += 1;
+        }
+        used_numbers.insert((task.project_id.clone(), number));
+        let id = format!("{key}-{number}");
+        task_id_map.insert(task.id.clone(), id.clone());
+        let label_ids: Vec<String> = task
+            .label_ids
+            .iter()
+            .filter(|label_id| {
+                target.labels.iter().any(|label| label.id == **label_id && label.project_id == task.project_id)
+            })
+            .cloned()
+            .collect();
+        let cycle_id = task
+            .cycle_id
+            .clone()
+            .filter(|id| target.cycles.iter().any(|cycle| cycle.id == *id && cycle.project_id == task.project_id));
+        let module_id = task
+            .module_id
+            .clone()
+            .filter(|id| target.modules.iter().any(|module| module.id == *id && module.project_id == task.project_id));
+        let placed = TaskItem {
+            id: id.clone(),
+            project_id: task.project_id.clone(),
+            lane_id: lane.id.clone(),
+            number,
+            title: task.title.trim().to_string(),
+            notes: task.notes.clone(),
+            status: lane.status,
+            priority: task.priority,
+            due_date: task.due_date.clone(),
+            sort_order: task.sort_order,
+            created_at: task.created_at,
+            completed_at: if lane.status == TaskStatus::Done { task.completed_at } else { None },
+            label_ids,
+            kind: task.kind,
+            cycle_id,
+            module_id,
+            archived_at: task.archived_at,
+        };
+        if placed.archived_at.is_some() {
+            target.archived_lanes.insert(id.clone(), lane.id.clone());
+        }
+        if let Some(existing) = target.tasks.iter_mut().find(|other| other.id == placed.id) {
+            *existing = placed;
+        } else {
+            target.tasks.push(placed);
+        }
+        target
+            .task_meta
+            .insert(id, crate::repository::TaskMeta { updated_at: task.created_at, updated_by: "import".into() });
+    }
+
     for project in &file.projects {
-        if db::lanes(&transaction, &project.id)?.is_empty() {
-            db::insert_default_lanes(&transaction, &project.id)?;
+        let max =
+            target.tasks.iter().filter(|task| task.project_id == project.id).map(|task| task.number).max().unwrap_or(0);
+        let next = target.next_numbers.entry(project.id.clone()).or_insert(1);
+        if *next <= max {
+            *next = max + 1;
         }
     }
 
-    // Numbered tasks first, so tasks from older files get numbers above every number already in use.
-    let (numbered, unnumbered): (Vec<&TaskItem>, Vec<&TaskItem>) = file.tasks.iter().partition(|t| t.number > 0);
-    for task in &numbered {
-        place_task(&transaction, task, task.number)?;
-    }
-    let project_ids: HashSet<&str> = file.tasks.iter().map(|task| task.project_id.as_str()).collect();
-    for project_id in &project_ids {
-        db::sync_next_number(&transaction, project_id)?;
-    }
-    for task in &unnumbered {
-        let number = db::take_task_number(&transaction, &task.project_id)?;
-        place_task(&transaction, task, number)?;
-    }
-    // History of tasks in the file replaces what the store had for them.
-    let with_history: HashSet<&str> = file.history.iter().map(|change| change.task_id.as_str()).collect();
-    for task_id in &with_history {
-        if db::task(&transaction, task_id).is_ok() {
-            transaction.execute("DELETE FROM task_change WHERE task_id = ?1", [task_id])?;
-        }
-    }
-    for change in &file.history {
-        if with_history.contains(change.task_id.as_str()) && db::task(&transaction, &change.task_id).is_ok() {
-            db::record_change(&transaction, change)?;
-        }
-    }
-    // A pin whose item is missing or in another project is dropped, not an error. A pin for an item
-    // that already has one replaces it.
+    // A pin whose item is missing or in another project is dropped, not an error.
     for pin in &file.pins {
-        if db::project_of_item(&transaction, pin.kind, &pin.item_id).is_ok_and(|project| project == pin.project_id) {
-            if let Some(existing) = db::pin_for_item(&transaction, pin.kind, &pin.item_id)?
-                && existing.id != pin.id
-            {
-                db::delete_pin_for_item(&transaction, pin.kind, &pin.item_id)?;
+        let item_id = if pin.kind == PinKind::Task {
+            match task_id_map.get(&pin.item_id) {
+                Some(id) => id.clone(),
+                None => continue,
             }
-            db::upsert_pin(&transaction, pin)?;
+        } else {
+            pin.item_id.clone()
+        };
+        let project_id = match pin.kind {
+            PinKind::Task => target.task(&item_id).map(|task| task.project_id.clone()),
+            PinKind::Cycle => target.cycle(&item_id).map(|cycle| cycle.project_id.clone()),
+            PinKind::Module => target.module(&item_id).map(|module| module.project_id.clone()),
+        };
+        let Ok(project_id) = project_id else { continue };
+        if project_id != pin.project_id {
+            continue;
+        }
+        if let Some(existing) =
+            target.pins.iter().find(|other| other.kind == pin.kind && other.item_id == item_id && other.id != pin.id)
+        {
+            let existing_id = existing.id.clone();
+            target.pins.retain(|other| other.id != existing_id);
+        }
+        let placed = Pin { item_id, ..pin.clone() };
+        if let Some(existing) = target.pins.iter_mut().find(|other| other.id == placed.id) {
+            *existing = placed;
+        } else {
+            target.pins.push(placed);
         }
     }
-    transaction.commit()?;
 
+    target.validate()?;
+    *workspace = target;
     Ok(ImportSummary { projects: file.projects.len() as u32, tasks: file.tasks.len() as u32 })
-}
-
-fn place_task(connection: &Connection, task: &TaskItem, number: i64) -> Result<(), CoreError> {
-    if !db::project_exists(connection, &task.project_id)? {
-        return Err(CoreError::import(format!(
-            "Task '{}' belongs to a project that is not in the file or the store.",
-            task.title
-        )));
-    }
-    let lane = lane_for(connection, task)?;
-    let in_project = |project_id: &str| project_id == task.project_id;
-    let cycle_id =
-        task.cycle_id.clone().filter(|id| db::cycle(connection, id).is_ok_and(|c| in_project(&c.project_id)));
-    let module_id =
-        task.module_id.clone().filter(|id| db::module(connection, id).is_ok_and(|m| in_project(&m.project_id)));
-    let placed = TaskItem { lane_id: lane.id, number, cycle_id, module_id, ..task.clone() }.with_status(lane.status);
-    db::upsert_task(connection, &placed)?;
-    let label_ids: Vec<String> = task
-        .label_ids
-        .iter()
-        .filter(|id| db::label(connection, id).is_ok_and(|label| label.project_id == task.project_id))
-        .cloned()
-        .collect();
-    db::set_task_labels(connection, &task.id, &label_ids)
 }
 
 fn non_empty_or(value: &str, fallback: &str) -> String {
     if value.trim().is_empty() { fallback.to_string() } else { value.to_string() }
 }
 
-/// The task's own lane when it exists in the same project, else the first lane with the task's status.
-fn lane_for(connection: &Connection, task: &TaskItem) -> Result<Lane, CoreError> {
-    if let Ok(lane) = db::lane(connection, &task.lane_id)
-        && lane.project_id == task.project_id
-    {
-        return Ok(lane);
-    }
-    if let Some(lane) = db::first_lane_with_status(connection, &task.project_id, task.status)? {
-        return Ok(lane);
-    }
-    let lanes = match db::lanes(connection, &task.project_id)? {
-        lanes if lanes.is_empty() => db::insert_default_lanes(connection, &task.project_id)?,
-        lanes => lanes,
-    };
-    let fallback = lanes.iter().find(|lane| lane.status == task.status).unwrap_or(&lanes[0]);
-    Ok(fallback.clone())
-}
-
 fn validate(file: &ExportFile) -> Result<(), CoreError> {
     // Files exported under the app's previous name still import.
-    if file.format != FORMAT && file.format != crate::previous::EXPORT_FORMAT {
+    if file.format != FORMAT && file.format != "openagile" {
         return Err(CoreError::import(format!("Unknown file format '{}'.", file.format)));
     }
     if file.version > VERSION {
@@ -295,6 +448,9 @@ fn validate(file: &ExportFile) -> Result<(), CoreError> {
             return Err(CoreError::import(format!("Task id {} appears twice.", task.id)));
         }
     }
+    let _ = Priority::NoPriority;
+    let _ = TaskKind::Task;
+    let _ = PathBuf::new();
     Ok(())
 }
 
@@ -304,17 +460,24 @@ fn as_import_error(error: CoreError) -> CoreError {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use crate::model::{Priority, TaskStatus};
-    use crate::store::{IN_MEMORY, ProjectStore};
+    use crate::store::ProjectStore;
 
     use super::*;
+
+    fn store() -> Arc<ProjectStore> {
+        let path = std::env::temp_dir().join(format!("openboard-transfer-{}", uuid::Uuid::new_v4())).join("repo");
+        ProjectStore::create(path.to_string_lossy().into_owned(), None, None).unwrap()
+    }
 
     fn lane(store: &ProjectStore, project_id: &str, status: TaskStatus) -> Lane {
         store.lanes(project_id.into()).unwrap().into_iter().find(|lane| lane.status == status).unwrap()
     }
 
-    fn seeded_store() -> std::sync::Arc<ProjectStore> {
-        let store = ProjectStore::open(IN_MEMORY.into()).unwrap();
+    fn seeded_store() -> Arc<ProjectStore> {
+        let store = store();
         let website = store.create_project("Website".into()).unwrap();
         let book = store.create_project("Book".into()).unwrap();
         let review = store.create_lane(website.id.clone(), "Review".into(), TaskStatus::Doing).unwrap();
@@ -356,7 +519,7 @@ mod tests {
     #[test]
     fn export_then_replace_import_round_trips_everything() {
         let source = seeded_store();
-        let target = ProjectStore::open(IN_MEMORY.into()).unwrap();
+        let target = store();
         target.create_project("Will be replaced".into()).unwrap();
 
         let summary = target.import_json(source.export_json().unwrap(), ImportMode::Replace).unwrap();
@@ -368,7 +531,7 @@ mod tests {
     #[test]
     fn merge_overwrites_same_ids_and_keeps_the_rest() {
         let source = seeded_store();
-        let target = ProjectStore::open(IN_MEMORY.into()).unwrap();
+        let target = store();
         let local = target.create_project("Local only".into()).unwrap();
         target.import_json(source.export_json().unwrap(), ImportMode::Merge).unwrap();
 
@@ -385,7 +548,7 @@ mod tests {
 
     #[test]
     fn bundled_sample_data_imports() {
-        let store = ProjectStore::open(IN_MEMORY.into()).unwrap();
+        let store = store();
         let json = include_str!("../../samples/sample-data.json");
         let summary = store.import_json(json.into(), ImportMode::Replace).unwrap();
         assert_eq!(summary, ImportSummary { projects: 5, tasks: 56 });
@@ -406,15 +569,15 @@ mod tests {
 
     #[test]
     fn files_exported_under_the_previous_name_import() {
-        let source = ProjectStore::open(IN_MEMORY.into()).unwrap();
+        let source = store();
         source.import_json(include_str!("../../samples/sample-data.json").into(), ImportMode::Replace).unwrap();
         let json = source.export_json().unwrap().replacen("\"openboard\"", "\"openagile\"", 1);
         assert!(json.contains("\"format\": \"openagile\""));
-        let store = ProjectStore::open(IN_MEMORY.into()).unwrap();
-        assert_eq!(store.import_json(json, ImportMode::Replace).unwrap().projects, 5);
+        let target = store();
+        assert_eq!(target.import_json(json, ImportMode::Replace).unwrap().projects, 5);
 
         let other = source.export_json().unwrap().replacen("\"openboard\"", "\"somethingelse\"", 1);
-        assert!(store.import_json(other, ImportMode::Replace).is_err());
+        assert!(target.import_json(other, ImportMode::Replace).is_err());
     }
 
     #[test]
@@ -429,12 +592,12 @@ mod tests {
                  "sort_order": 2, "created_at": 1, "completed_at": 7}
             ]
         }"#;
-        let store = ProjectStore::open(IN_MEMORY.into()).unwrap();
+        let store = store();
         store.import_json(json.into(), ImportMode::Replace).unwrap();
 
         let tasks = store.tasks("p1".into()).unwrap();
-        let build = tasks.iter().find(|t| t.id == "t1").unwrap();
-        let ship = tasks.iter().find(|t| t.id == "t2").unwrap();
+        let build = tasks.iter().find(|t| t.title == "Build").unwrap();
+        let ship = tasks.iter().find(|t| t.title == "Ship").unwrap();
         assert_eq!(build.lane_id, lane(&store, "p1", TaskStatus::Doing).id);
         assert_eq!((ship.status, ship.completed_at), (TaskStatus::Done, Some(7)));
         assert_eq!(store.lanes("p1".into()).unwrap().len(), 4);
@@ -481,13 +644,13 @@ mod tests {
 
     #[test]
     fn one_project_exports_alone_and_imports_back() {
-        let source = ProjectStore::open(IN_MEMORY.into()).unwrap();
+        let source = store();
         source.import_json(include_str!("../../samples/sample-data.json").into(), ImportMode::Replace).unwrap();
         let projects = source.projects(true).unwrap();
         let chosen = &projects[1];
         let json = source.export_project_json(chosen.id.clone()).unwrap();
 
-        let target = ProjectStore::open(IN_MEMORY.into()).unwrap();
+        let target = store();
         let summary = target.import_json(json, ImportMode::Merge).unwrap();
         let imported = target.projects(true).unwrap();
         assert_eq!(imported.len(), 1);

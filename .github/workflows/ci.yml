@@ -1,6 +1,6 @@
-# Checks the Rust core's formatting and lints and runs its tests on every push and pull request. The core holds all
-# the rules, so this catches most mistakes; it runs on Linux because it's fast
-# and free. The app itself is built by the release workflow on a Mac.
+# Checks the portable Rust core and the native GTK app on Linux, and that the SwiftUI app still
+# builds against the generated UniFFI bindings on macOS. The macOS job builds but does not run or
+# install the app; runtime verification stays on a Mac.
 name: CI
 
 on:
@@ -13,7 +13,7 @@ permissions:
   contents: read
 
 jobs:
-  test:
+  core:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -29,3 +29,58 @@ jobs:
       - name: Tests
         run: cargo test --locked
         working-directory: core
+
+  gtk:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: GTK and libadwaita development packages
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libgtk-4-dev libadwaita-1-dev
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            core
+            gtk
+      - name: Formatting
+        run: cargo fmt --check
+        working-directory: gtk
+      - name: Lints
+        run: cargo clippy --locked --all-targets -- -D warnings
+        working-directory: gtk
+      - name: Tests
+        run: cargo test --locked
+        working-directory: gtk
+      - name: Build
+        run: cargo build --locked --release
+        working-directory: gtk
+
+  macos:
+    runs-on: macos-26
+    steps:
+      - uses: actions/checkout@v7
+      # The runner's default Xcode can be older than the one the app is written against, and an
+      # older Swift compiler crashed building it. Use the newest Xcode the image has.
+      - name: Use the newest Xcode
+        run: |
+          xcode=$(ls -d /Applications/Xcode*.app | sort -V | tail -1)
+          sudo xcode-select -s "$xcode"
+          echo "$xcode"
+          swift --version
+          echo "::notice title=Toolchain::$(basename "$xcode"), $(swift --version 2>&1 | head -1)"
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: core
+      - name: Build the core and generate Swift bindings
+        working-directory: core
+        run: |
+          cargo build --release --lib
+          cargo run --release --quiet --bin uniffi-bindgen -- \
+            generate --library "$PWD/target/release/libopenboard_core.dylib" --language swift --out-dir "$RUNNER_TEMP/bindings"
+          mkdir -p "$GITHUB_WORKSPACE/Sources/OpenBoardCore" "$GITHUB_WORKSPACE/Sources/OpenBoardCoreFFI/include"
+          cp "$RUNNER_TEMP/bindings/OpenBoardCore.swift" "$GITHUB_WORKSPACE/Sources/OpenBoardCore/OpenBoardCore.swift"
+          cp "$RUNNER_TEMP/bindings/OpenBoardCoreFFI.h" "$GITHUB_WORKSPACE/Sources/OpenBoardCoreFFI/include/OpenBoardCoreFFI.h"
+      - name: Build the SwiftUI app
+        run: swift build

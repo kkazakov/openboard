@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=OpenBoard
+GenericName=Project Manager
+Comment=Plan, organize, and execute projects in a git repository
+Exec=openboard-gtk
+Icon=openboard
+Terminal=false
+Categories=Office;ProjectManagement;
+Keywords=kanban;tasks;projects;git;notes;
+StartupNotify=true

@@ -17,8 +17,6 @@ let package = Package(
                 // A full path, not -l: the same folder also holds the .dylib, which the linker would prefer.
                 .unsafeFlags([rustCoreLibrary]),
                 .linkedLibrary("iconv"),
-                // The core uses the system's SQLite (see core/Cargo.toml).
-                .linkedLibrary("sqlite3"),
             ]
         ),
         .target(

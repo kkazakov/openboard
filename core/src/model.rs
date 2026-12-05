@@ -1,5 +1,3 @@
-use rusqlite::ToSql;
-use rusqlite::types::{FromSql, FromSqlError, FromSqlResult, ToSqlOutput, ValueRef};
 use serde::{Deserialize, Serialize};
 
 use crate::error::CoreError;
@@ -14,10 +12,11 @@ pub enum TaskStatus {
     Done,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, uniffi::Enum)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize, uniffi::Enum)]
 #[serde(rename_all = "lowercase")]
 pub enum Priority {
     /// Files from before format version 3 call this "normal".
+    #[default]
     #[serde(rename = "none", alias = "normal")]
     NoPriority,
     Low,
@@ -69,38 +68,6 @@ pub enum ThemeMode {
     Auto,
     Light,
     Dark,
-}
-
-impl ThemeMode {
-    pub(crate) fn as_str(self) -> &'static str {
-        match self {
-            Self::Auto => "auto",
-            Self::Light => "light",
-            Self::Dark => "dark",
-        }
-    }
-
-    pub(crate) fn parse(value: &str) -> Option<Self> {
-        match value {
-            "auto" => Some(Self::Auto),
-            "light" => Some(Self::Light),
-            "dark" => Some(Self::Dark),
-            _ => None,
-        }
-    }
-}
-
-impl ToSql for ThemeMode {
-    fn to_sql(&self) -> rusqlite::Result<ToSqlOutput<'_>> {
-        Ok(self.as_str().into())
-    }
-}
-
-impl FromSql for ThemeMode {
-    fn column_result(value: ValueRef<'_>) -> FromSqlResult<Self> {
-        let text = value.as_str()?;
-        Self::parse(text).ok_or_else(|| FromSqlError::Other(format!("unknown theme mode '{text}'").into()))
-    }
 }
 
 /// What a sidebar pin points at.
@@ -275,6 +242,16 @@ impl NewProject {
 pub(crate) const PROJECT_COLORS: [&str; 8] = ["indigo", "blue", "teal", "green", "orange", "pink", "purple", "red"];
 pub(crate) const DEFAULT_PROJECT_ICON: &str = "folder";
 
+/// The four lanes every project starts with, as `(slug, name, status)`.
+pub(crate) fn default_lane_specs() -> [(&'static str, &'static str, TaskStatus); 4] {
+    [
+        ("backlog", "Backlog", TaskStatus::Backlog),
+        ("to-do", "To Do", TaskStatus::Todo),
+        ("in-progress", "In Progress", TaskStatus::Doing),
+        ("done", "Done", TaskStatus::Done),
+    ]
+}
+
 /// Initials of a multi-word name, else the first three letters: "Personal Website" -> "PW", "Website" -> "WEB".
 pub(crate) fn suggested_key(name: &str) -> String {
     let words: Vec<&str> = name.split(|c: char| !c.is_ascii_alphanumeric()).filter(|w| !w.is_empty()).collect();
@@ -308,16 +285,6 @@ impl TaskStatus {
             Self::Done => "done",
         }
     }
-
-    pub(crate) fn parse(value: &str) -> Option<Self> {
-        match value {
-            "backlog" => Some(Self::Backlog),
-            "todo" => Some(Self::Todo),
-            "doing" => Some(Self::Doing),
-            "done" => Some(Self::Done),
-            _ => None,
-        }
-    }
 }
 
 impl TaskStatus {
@@ -336,7 +303,7 @@ impl TaskItem {
     pub(crate) fn with_status(self, status: TaskStatus) -> Self {
         let completed_at = match (self.status, status) {
             (TaskStatus::Done, TaskStatus::Done) => self.completed_at,
-            (_, TaskStatus::Done) => Some(crate::db::now_millis()),
+            (_, TaskStatus::Done) => Some(crate::repository::now_millis()),
             _ => None,
         };
         Self { status, completed_at, ..self }
@@ -377,32 +344,6 @@ impl Priority {
     }
 }
 
-impl ToSql for TaskStatus {
-    fn to_sql(&self) -> rusqlite::Result<ToSqlOutput<'_>> {
-        Ok(self.as_str().into())
-    }
-}
-
-impl FromSql for TaskStatus {
-    fn column_result(value: ValueRef<'_>) -> FromSqlResult<Self> {
-        let text = value.as_str()?;
-        Self::parse(text).ok_or_else(|| FromSqlError::Other(format!("unknown task status '{text}'").into()))
-    }
-}
-
-impl ToSql for Priority {
-    fn to_sql(&self) -> rusqlite::Result<ToSqlOutput<'_>> {
-        Ok(self.as_str().into())
-    }
-}
-
-impl FromSql for Priority {
-    fn column_result(value: ValueRef<'_>) -> FromSqlResult<Self> {
-        let text = value.as_str()?;
-        Self::parse(text).ok_or_else(|| FromSqlError::Other(format!("unknown priority '{text}'").into()))
-    }
-}
-
 impl TaskKind {
     pub(crate) fn display(self) -> &'static str {
         match self {
@@ -430,19 +371,6 @@ impl TaskKind {
             "improvement" => Some(Self::Improvement),
             _ => None,
         }
-    }
-}
-
-impl ToSql for TaskKind {
-    fn to_sql(&self) -> rusqlite::Result<ToSqlOutput<'_>> {
-        Ok(self.as_str().into())
-    }
-}
-
-impl FromSql for TaskKind {
-    fn column_result(value: ValueRef<'_>) -> FromSqlResult<Self> {
-        let text = value.as_str()?;
-        Self::parse(text).ok_or_else(|| FromSqlError::Other(format!("unknown task type '{text}'").into()))
     }
 }
 
@@ -541,4 +469,32 @@ mod tests {
         assert_eq!(required_text("  Launch  ", "Name").unwrap(), "Launch");
         assert!(required_text("   ", "Name").is_err());
     }
+}
+
+/// How sync is doing, for the app's header and banner.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, uniffi::Enum)]
+#[serde(rename_all = "lowercase")]
+pub enum SyncState {
+    /// No remote is configured; commits stay on this machine.
+    #[default]
+    Local,
+    Syncing,
+    Synced,
+    /// Commits are waiting to be made or pushed.
+    Pending,
+    /// The remote could not be reached; commits are safe locally and will retry.
+    Offline,
+    /// Something needs a person: a bad remote, credentials, or an unresolvable rebase.
+    Error,
+}
+
+/// The app's view of sync: what it is doing, where it syncs, and any message to show.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize, uniffi::Record)]
+pub struct SyncStatus {
+    pub state: SyncState,
+    pub message: String,
+    pub remote: String,
+    pub branch: String,
+    pub pending: bool,
+    pub last_sync: i64,
 }

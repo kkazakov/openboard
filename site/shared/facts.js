@@ -1,20 +1,17 @@
-// Facts every site version shows. Change them here, not in the pages: each page
-// has the same text written in, and this script fills [data-fact] and
-// [data-fact-href] elements from it. The Pages workflow sets `version` from
-// build.sh on every deploy, so a release needs no edit here.
+// Facts every site version shows. The Pages workflow sets `version` from the latest release.
 window.FACTS = {
   name: "OpenBoard",
   version: "0.1.0",
   macos: "macOS 15 or later",
-  // Measured on a MacBook Air (M1, 16 GB): the installed app, the agent command inside it included.
-  appSize: "3.6 MB",
-  // Idle, a minute after launch with sample data: CPU from process time, memory from `footprint`.
-  idleCpu: "0.03%",
-  idleRam: "45 MB",
+  linux: "GTK4 and libadwaita on Linux",
+  // Measured on Linux (CachyOS, GNOME Wayland) with the sample data, release build.
+  appSize: "2.0 MB",
+  idleCpu: "0.20%",
+  idleRam: "269 MB",
   accounts: "0",
   repo: "https://github.com/igorsyrbu/openboard",
-  // The release workflow attaches a copy without the version to every release, so this never changes.
   dmg: "https://github.com/igorsyrbu/openboard/releases/latest/download/OpenBoard.dmg",
+  linuxTar: "https://github.com/igorsyrbu/openboard/releases/latest/download/OpenBoard-linux.tar.gz",
   releases: "https://github.com/igorsyrbu/openboard/releases",
   build: "https://github.com/igorsyrbu/openboard#build-from-source",
   license: "https://github.com/igorsyrbu/openboard/blob/main/LICENSE",

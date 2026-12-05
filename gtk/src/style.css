@@ -1,0 +1,146 @@
+/* OpenBoard for Linux: Adwaita surfaces, project accents, and compact board density. */
+
+.task-card {
+  background-color: @card_bg_color;
+  border: 1px solid alpha(@borders, 0.75);
+  border-radius: 10px;
+  padding: 9px 10px;
+  box-shadow: 0 1px 2px alpha(black, 0.05);
+}
+
+.task-card:hover {
+  background-color: alpha(@accent_bg_color, 0.06);
+}
+
+.task-card.selected-card {
+  outline: 2px solid @accent_bg_color;
+  outline-offset: -1px;
+}
+
+.task-title {
+  font-weight: 600;
+}
+
+.lane-column {
+  background-color: alpha(@view_bg_color, 0.55);
+  border: 1px solid alpha(@borders, 0.6);
+  border-radius: 12px;
+}
+
+.lane-column.drop-hover {
+  background-color: alpha(@accent_bg_color, 0.10);
+  border-color: @accent_bg_color;
+}
+
+.lane-empty {
+  font-style: italic;
+}
+
+.drop-placeholder {
+  background-color: @accent_bg_color;
+  border-radius: 2px;
+  margin-top: 2px;
+  margin-bottom: 2px;
+}
+
+.chip {
+  background-color: alpha(@card_fg_color, 0.07);
+  border-radius: 6px;
+  padding: 1px 6px;
+  font-size: 0.78em;
+}
+
+.type-chip {
+  color: @accent_color;
+}
+
+.module-chip {
+  color: alpha(@card_fg_color, 0.75);
+}
+
+.due-chip {
+  color: alpha(@card_fg_color, 0.7);
+}
+
+.due-overdue {
+  color: @destructive_color;
+  background-color: alpha(@destructive_bg_color, 0.16);
+}
+
+.priority-low { color: alpha(@card_fg_color, 0.65); }
+.priority-medium { color: #2a7ab0; }
+.priority-high { color: #b06a00; }
+.priority-urgent { color: @destructive_color; }
+
+.filter-chip {
+  background-color: alpha(@accent_bg_color, 0.16);
+  border-radius: 999px;
+  padding: 2px 10px;
+}
+
+.token-red { color: #e5484d; }
+.token-orange { color: #e8890c; }
+.token-yellow { color: #c7a600; }
+.token-green { color: #2f9e44; }
+.token-teal { color: #0d9488; }
+.token-blue { color: #2f7ed8; }
+.token-purple { color: #8b5cf6; }
+.token-pink { color: #d6409f; }
+.token-indigo { color: #5b6ee1; }
+.token-gray { color: #7a7a7a; }
+
+.notes-source {
+  font-family: monospace;
+  font-size: 0.95em;
+}
+
+.markdown-preview .title-1 { font-size: 1.5em; font-weight: 700; }
+.markdown-preview .title-2 { font-size: 1.25em; font-weight: 700; }
+.markdown-preview .title-3 { font-size: 1.1em; font-weight: 700; }
+.markdown-preview .title-4 { font-weight: 700; }
+
+.markdown-preview .quote {
+  border-left: 3px solid alpha(@accent_bg_color, 0.55);
+  padding-left: 10px;
+  color: alpha(@view_fg_color, 0.8);
+}
+
+.code-block {
+  font-family: monospace;
+  background-color: alpha(@view_fg_color, 0.06);
+  border-radius: 8px;
+  padding: 8px 10px;
+}
+
+.compact .task-card {
+  padding: 5px 8px;
+  border-radius: 8px;
+}
+
+.compact .task-title {
+  font-size: 0.95em;
+}
+
+.sidebar-title {
+  font-weight: 700;
+}
+
+.selected-project {
+  background-color: alpha(@accent_bg_color, 0.14);
+  border-radius: 8px;
+}
+
+.selected-section {
+  background-color: alpha(@accent_bg_color, 0.10);
+  border-radius: 8px;
+}
+
+.property-list {
+  background-color: alpha(@card_bg_color, 0.6);
+  border-radius: 10px;
+  padding: 8px 10px;
+}
+
+.inspector-pane {
+  border-left: 1px solid alpha(@borders, 0.7);
+}

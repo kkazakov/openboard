@@ -1,17 +1,12 @@
-# Push a tag like v0.2.0 and this builds the app on a Mac, attaches the DMG to
-# a GitHub release with notes written from the merged pull requests, and
-# redeploys the site so it shows the new version.
+# Push a tag like v0.2.0 and this builds the macOS DMG and the Linux tarball, publishes both to a
+# GitHub release, and redeploys the site so it shows the new version.
 #
 #   git tag v0.2.0 && git push origin v0.2.0
-#
-# The DMG is attached twice: OpenBoard-0.2.0.dmg, and OpenBoard.dmg, which the
-# site's download links point at through releases/latest, so they never change.
 name: Release
 
 on:
   push:
     tags: ["v*"]
-  # Run it by hand from the Actions tab: Run workflow, then pick the tag under "Use workflow from".
   workflow_dispatch:
 
 permissions:
@@ -20,12 +15,8 @@ permissions:
 jobs:
   dmg:
     runs-on: macos-26
-    permissions:
-      contents: write
     steps:
       - uses: actions/checkout@v7
-      # The runner's default Xcode can be older than the one the app is written against, and an older
-      # Swift compiler crashed building it (signal 11). Use the newest Xcode the image has.
       - name: Use the newest Xcode
         run: |
           xcode=$(ls -d /Applications/Xcode*.app | sort -V | tail -1)
@@ -42,13 +33,60 @@ jobs:
           version="${GITHUB_REF_NAME#v}"
           VERSION="$version" ./build.sh --dmg
           cp "dist/OpenBoard-$version.dmg" dist/OpenBoard.dmg
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dmg
+          path: dist/*.dmg
+
+  linux:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: GTK and libadwaita development packages
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libgtk-4-dev libadwaita-1-dev
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            core
+            gtk
+      - name: Test the core and the GTK app
+        run: |
+          cargo test --locked --manifest-path core/Cargo.toml
+          cargo test --locked --manifest-path gtk/Cargo.toml
+      - name: Build the tarball
+        run: tools/linux-package.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux
+          path: |
+            dist/OpenBoard-linux-x86_64.tar.gz
+            dist/OpenBoard-linux.tar.gz
+
+  publish:
+    needs: [dmg, linux]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: "*"
+          merge-multiple: true
+          path: dist
       - name: Publish the release
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release create "$GITHUB_REF_NAME" dist/*.dmg --title "OpenBoard ${GITHUB_REF_NAME#v}" --generate-notes --verify-tag
+        run: |
+          ls -lh dist
+          # Keep both the versioned files and the stable names the site links to.
+          gh release create "$GITHUB_REF_NAME" dist/*.dmg dist/OpenBoard-linux*.tar.gz \
+            --title "OpenBoard ${GITHUB_REF_NAME#v}" --generate-notes --verify-tag
 
   site:
-    needs: dmg
+    needs: publish
     uses: ./.github/workflows/pages.yml
     permissions:
       contents: read

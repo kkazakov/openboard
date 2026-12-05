@@ -33,6 +33,10 @@ enum SettingKey {
     static let pageFrameWidth = "pageFrameWidth"
     static let pageCornerRadius = "pageCornerRadius"
     static let pageFrameInFullScreen = "pageFrameInFullScreen"
+    static let repoPath = "repoPath"
+    static let repoRemote = "repoRemote"
+    static let repoBranch = "repoBranch"
+    static let repoPollSeconds = "repoPollSeconds"
 
     static func registerDefaults(in defaults: UserDefaults) {
         defaults.register(defaults: [
@@ -64,6 +68,10 @@ enum SettingKey {
             pageFrameWidth: PageFrame.defaultWidth,
             pageCornerRadius: PageFrame.defaultCornerRadius,
             pageFrameInFullScreen: FullScreenFrame.keep.rawValue,
+            repoPath: "",
+            repoRemote: "",
+            repoBranch: "",
+            repoPollSeconds: 10,
         ])
     }
 }

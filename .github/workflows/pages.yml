@@ -28,7 +28,7 @@ jobs:
           set -euo pipefail
           out=_site
           mkdir -p "$out"
-          # The page and its shared clips, shots, and icons.
+          # The page and its shared screenshots, icons, grain, and facts.
           cp site/*.html site/*.css site/*.js "$out/"
           cp -R site/shared "$out/shared"
           # The version on the site is the latest release's, when there is one.

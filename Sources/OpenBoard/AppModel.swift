@@ -79,6 +79,8 @@ final class AppModel {
     private var tasksByLane: [String: [TaskItem]] = [:]
     /// Sidebar pins of every active project.
     private(set) var pinsByProject: [String: [Pin]] = [:]
+    private(set) var syncStatus: SyncStatus?
+    @ObservationIgnored private var syncTask: Task<Void, Never>?
 
     var destination: Destination? = .home {
         didSet {
@@ -195,6 +197,53 @@ final class AppModel {
         }
         reload()
         watchOutsideChanges()
+        store.startSync()
+        syncStatus = store.syncStatus()
+        syncTask = Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(1))
+                guard let self else { return }
+                self.syncStatus = self.store.syncStatus()
+            }
+        }
+    }
+
+    /// Applies the machine-local sync settings and starts using the repository.
+    func configureSync(remote: String, branch: String, pollSeconds: Int) {
+        store.configureSync(
+            remote: remote.trimmingCharacters(in: .whitespaces).isEmpty ? nil : remote,
+            branch: branch.trimmingCharacters(in: .whitespaces).isEmpty ? nil : branch,
+            pollIntervalSeconds: UInt32(max(1, pollSeconds))
+        )
+        syncStatus = store.syncStatus()
+    }
+
+    func syncNow() {
+        Task { [weak self] in
+            guard let self else { return }
+            _ = try? self.store.syncNow()
+            self.syncStatus = self.store.syncStatus()
+        }
+    }
+
+    func shutdown() {
+        syncTask?.cancel()
+        _ = try? store.shutdown()
+    }
+
+    /// A nonmodal banner for sync failures that need attention; local-only and synced states stay quiet.
+    var syncBannerMessage: String? {
+        guard let status = syncStatus else { return nil }
+        switch status.state {
+        case .offline:
+            return status.message.isEmpty
+                ? "Could not sync \(storePath). Changes are safe on this Mac."
+                : "\(status.message) · \(storePath)"
+        case .error:
+            return status.message.isEmpty ? "Sync needs attention for \(storePath)." : status.message
+        default:
+            return nil
+        }
     }
 
     @ObservationIgnored private var seenDataVersion: Int64 = 0
