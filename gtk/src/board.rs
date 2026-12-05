@@ -345,6 +345,10 @@ fn card(window: &Rc<Window>, project: &Project, task: &TaskItem, lanes: &[Lane])
     if window.task.borrow().as_deref() == Some(task.id.as_str()) {
         card.add_css_class("selected-card");
     }
+    window
+        .task_rows
+        .borrow_mut()
+        .push((task.id.clone(), card.clone().upcast()));
 
     let top = gtk::Box::new(gtk::Orientation::Horizontal, 6);
     let id = gtk::Label::new(Some(&task.id));
@@ -660,8 +664,16 @@ fn list_row(
     row.append(&menu);
     let button = gtk::Button::new();
     button.add_css_class("flat");
+    button.add_css_class("task-list-row");
     button.set_halign(gtk::Align::Fill);
     button.set_child(Some(&row));
+    if window.task.borrow().as_deref() == Some(task.id.as_str()) {
+        button.add_css_class("selected-row");
+    }
+    window
+        .task_rows
+        .borrow_mut()
+        .push((task.id.clone(), button.clone().upcast()));
     let this = window.clone();
     let task_id = task.id.clone();
     button.connect_clicked(move |_| this.open_task(task_id.clone()));

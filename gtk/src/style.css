@@ -17,6 +17,11 @@
   outline-offset: -1px;
 }
 
+.task-list-row.selected-row {
+  background-color: alpha(@accent_bg_color, 0.12);
+  border-radius: 8px;
+}
+
 .task-title {
   font-weight: 600;
 }

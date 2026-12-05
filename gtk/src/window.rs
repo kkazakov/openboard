@@ -95,6 +95,7 @@ pub struct Window {
     pub project: RefCell<Option<String>>,
     pub section: Cell<Section>,
     pub task: RefCell<Option<String>>,
+    pub task_rows: RefCell<Vec<(String, gtk::Widget)>>,
     pub filter_module: RefCell<Option<String>>,
     pub filter_label: RefCell<Option<String>>,
     pub list_mode: Cell<bool>,
@@ -240,6 +241,7 @@ impl Window {
             project: RefCell::new(None),
             section: Cell::new(Section::Overview),
             task: RefCell::new(None),
+            task_rows: RefCell::new(Vec::new()),
             filter_module: RefCell::new(None),
             filter_label: RefCell::new(None),
             list_mode: Cell::new(false),
@@ -333,6 +335,7 @@ impl Window {
             self.save_notes_now();
         }
         *self.task.borrow_mut() = Some(id);
+        self.sync_task_selection();
         task_panel::build(self);
         self.inspector_host.set_visible(true);
     }
@@ -340,8 +343,26 @@ impl Window {
     pub fn close_inspector(self: &Rc<Self>) {
         self.save_notes_now();
         *self.task.borrow_mut() = None;
+        self.sync_task_selection();
         self.notes_view.borrow_mut().take();
         self.inspector_host.set_visible(false);
+    }
+
+    pub fn sync_task_selection(&self) {
+        let selected = self.task.borrow().clone();
+        for (id, widget) in self.task_rows.borrow().iter() {
+            let active = selected.as_deref() == Some(id.as_str());
+            let class = if widget.has_css_class("task-card") {
+                "selected-card"
+            } else {
+                "selected-row"
+            };
+            if active {
+                widget.add_css_class(class);
+            } else {
+                widget.remove_css_class(class);
+            }
+        }
     }
 
     pub fn refresh(self: &Rc<Self>) {
@@ -648,6 +669,7 @@ impl Window {
         while let Some(child) = self.content_stack.first_child() {
             self.content_stack.remove(&child);
         }
+        self.task_rows.borrow_mut().clear();
         let projects = self.projects();
         if projects.is_empty() {
             self.title.set_title("OpenBoard");
